@@ -1797,68 +1797,104 @@ async fn apply_stack_update(
     }
     let env_file = stack_env_for_apply(&dir);
     let candidate = dir.join("compose.yaml.new");
-    if let Err(error) = stacks::up(&project, &dir, &candidate, env_file.as_deref(), true).await {
-        discard_staged_update(&dir);
-        lock(state).record_stack_error(&endpoint.id, &project, &error.message);
-        return Err(error);
+    let apply_result = match stacks::up(&project, &dir, &candidate, env_file.as_deref(), true).await {
+        Err(error) => Err(error),
+        Ok(()) => {
+            confirm_update_stayed_up(&project, &dir, &candidate, env_file.as_deref()).await
+        }
+    };
+    if let Err(error) = lock(state).commit_stack_file(&endpoint.id, &project) {
+        return Err(ApiError::deploy(error));
     }
-    confirm_update_stayed_up(
-        state,
-        &endpoint.id,
-        &project,
-        &dir,
-        &candidate,
-        env_file.as_deref(),
-    )
-    .await?;
-    lock(state)
-        .commit_stack_file(&endpoint.id, &project)
-        .map_err(ApiError::deploy)?;
+    if let Err(error) = apply_result {
+        let message = format!("{} The Compose file was saved.", error.message);
+        lock(state).record_stack_error(&endpoint.id, &project, &message);
+        return Err(ApiError::deploy(message));
+    }
     Ok(())
 }
 
-fn discard_staged_update(dir: &std::path::Path) {
-    let _ = std::fs::remove_file(dir.join("compose.yaml.new"));
-    let _ = std::fs::remove_file(stacks::staged_env_file(dir));
+const UPDATE_CONFIRM_SETTLE: Duration = Duration::from_secs(1);
+const UPDATE_CONFIRM_GRACE: Duration = Duration::from_secs(15);
+const UPDATE_CONFIRM_POLL: Duration = Duration::from_millis(500);
+const UPDATE_CONFIRM_CLEAN_READS: usize = 3;
+
+async fn update_failure_status(
+    project: &str,
+    dir: &std::path::Path,
+    candidate: &std::path::Path,
+    env_file: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    match stacks::compose_ps(project, dir, candidate, env_file).await {
+        Ok(output) => match stacks::services_that_did_not_stay_up(&output) {
+            Ok(failed) if failed.is_empty() => Ok(None),
+            Ok(failed) => Ok(Some(format!(
+                "Compose finished, but {}.",
+                failed.join("; ")
+            ))),
+            Err(()) => Err("Could not read Compose status.".to_string()),
+        },
+        Err(error) => Err(error.message),
+    }
 }
 
-async fn restore_previous_stack(project: &str, dir: &std::path::Path) -> Result<(), ApiError> {
-    let previous = dir.join("compose.yaml");
-    if !previous.is_file() {
-        return Err(ApiError::deploy(
-            "The previous Compose file is missing, so the running stack could not be restored.",
-        ));
+async fn wait_for_update_to_stay_up<F, Fut>(
+    mut probe: F,
+    settle: Duration,
+    grace: Duration,
+    poll: Duration,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    tokio::time::sleep(settle).await;
+    let deadline = tokio::time::Instant::now() + grace;
+    let mut clean_reads = 0;
+    let mut last_reason = None;
+    loop {
+        match probe().await {
+            Ok(None) => {
+                clean_reads += 1;
+                if clean_reads >= UPDATE_CONFIRM_CLEAN_READS {
+                    return Ok(());
+                }
+            }
+            Ok(Some(reason)) => {
+                clean_reads = 0;
+                last_reason = Some(reason);
+            }
+            Err(reason) => {
+                clean_reads = 0;
+                last_reason = Some(reason);
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(
+                last_reason.unwrap_or_else(|| "Could not read Compose status.".to_string()),
+            );
+        }
+        tokio::time::sleep(poll.min(deadline.duration_since(now))).await;
     }
-    let env_file = stack_env_for_apply(dir);
-    stacks::up(project, dir, &previous, env_file.as_deref(), true).await
 }
 
 /// `up --detach` can return success after replacing containers that then exit.
-/// Do not commit that file. Put the last saved Compose file back and surface the error.
+/// Surface that as an update error; the caller still commits the edited file.
 async fn confirm_update_stayed_up(
-    state: &AppState,
-    endpoint_id: &str,
     project: &str,
     dir: &std::path::Path,
     candidate: &std::path::Path,
     env_file: Option<&std::path::Path>,
 ) -> Result<(), ApiError> {
-    let reason = match stacks::compose_ps(project, dir, candidate, env_file).await {
-        Ok(output) => match stacks::services_that_did_not_stay_up(&output) {
-            Ok(failed) if failed.is_empty() => return Ok(()),
-            Ok(failed) => format!("Compose finished, but {}.", failed.join("; ")),
-            Err(()) => "Could not read Compose status.".to_string(),
-        },
-        Err(error) => error.message,
-    };
-    discard_staged_update(dir);
-    let restore = restore_previous_stack(project, dir).await;
-    let message = match &restore {
-        Ok(()) => stacks::update_not_saved(&reason, Ok(())),
-        Err(error) => stacks::update_not_saved(&reason, Err(error.message.as_str())),
-    };
-    lock(state).record_stack_error(endpoint_id, project, &message);
-    Err(ApiError::deploy(message))
+    wait_for_update_to_stay_up(
+        || update_failure_status(project, dir, candidate, env_file),
+        UPDATE_CONFIRM_SETTLE,
+        UPDATE_CONFIRM_GRACE,
+        UPDATE_CONFIRM_POLL,
+    )
+    .await
+    .map_err(ApiError::deploy)
 }
 
 async fn stack_compose_lifecycle(
@@ -2984,6 +3020,54 @@ mod console_tests {
             HeaderValue::from_static("http://localhost:3000"),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn update_confirmation_retries_until_a_restarting_service_recovers() {
+        let mut probes = 0;
+        let result = wait_for_update_to_stay_up(
+            || {
+                probes += 1;
+                let probe = probes;
+                async move {
+                    if probe == 2 || probe > 3 {
+                        Ok(None)
+                    } else {
+                        Ok(Some("Compose finished, but web exited with status 1.".to_string()))
+                    }
+                }
+            },
+            Duration::ZERO,
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(probes, 6);
+    }
+
+    #[tokio::test]
+    async fn update_confirmation_still_fails_a_service_that_stays_down() {
+        let mut probes = 0;
+        let result = wait_for_update_to_stay_up(
+            || {
+                probes += 1;
+                async move {
+                    Ok(Some(
+                        "Compose finished, but web exited with status 1.".to_string(),
+                    ))
+                }
+            },
+            Duration::ZERO,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err(),
+            "Compose finished, but web exited with status 1."
+        );
+        assert!(probes > 1);
     }
 
     #[tokio::test]

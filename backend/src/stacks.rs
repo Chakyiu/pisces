@@ -210,6 +210,8 @@ async fn run(
     // Inherited stdin lets Compose wait on a registry prompt. The UI then stays
     // on Updating until the apply timeout, or longer if the process is not killed.
     command.stdin(std::process::Stdio::null());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
     command.kill_on_drop(true);
     let child = command
         .spawn()
@@ -273,14 +275,6 @@ pub fn services_that_did_not_stay_up(ps_output: &str) -> Result<Vec<String>, ()>
     Ok(failed)
 }
 
-pub fn update_not_saved(reason: &str, restore: Result<(), &str>) -> String {
-    let base = format!("{reason} The update was not saved.");
-    match restore {
-        Ok(()) => format!("{base} The previous stack was restored."),
-        Err(error) => format!("{base} Restoring the previous stack also failed. {error}"),
-    }
-}
-
 pub async fn compose_ps(
     project: &str,
     directory: &Path,
@@ -301,6 +295,8 @@ pub async fn compose_ps(
     }
     command.args(["ps", "--all", "--format", "json"]);
     command.stdin(std::process::Stdio::null());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
     command.kill_on_drop(true);
     let child = command
         .spawn()
@@ -414,18 +410,10 @@ mod tests {
     }
 
     #[test]
-    fn detach_success_is_not_saved_when_a_service_has_already_exited() {
+    fn detach_success_reports_a_service_that_has_already_exited() {
         let ps = r#"{"Command":"\"sh -c exit 1\"","ExitCode":1,"Health":"","Name":"demo-web-1","Service":"web","State":"exited"}"#;
         let failed = services_that_did_not_stay_up(ps).unwrap();
         assert_eq!(failed, vec!["web exited with status 1".to_string()]);
-        let message = update_not_saved(
-            &format!("Compose finished, but {}.", failed.join("; ")),
-            Ok(()),
-        );
-        assert!(message.contains("web exited with status 1"));
-        assert!(message.contains("The update was not saved."));
-        assert!(message.contains("The previous stack was restored."));
-        assert!(!message.to_lowercase().contains("updated"));
     }
 
     #[test]
@@ -447,10 +435,6 @@ mod tests {
                 "api is unhealthy".to_string(),
             ]
         );
-        let message = update_not_saved("Could not read Compose status.", Err("engine refused"));
-        assert!(message.contains("Could not read Compose status."));
-        assert!(message.contains("Restoring the previous stack also failed. engine refused"));
-        assert!(message.contains("The update was not saved."));
     }
 
     #[test]
