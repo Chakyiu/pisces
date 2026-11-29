@@ -804,7 +804,22 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
   overflow-y: auto;
 }
 .dialog h2 { margin: 0; font-size: 18px; font-weight: 600; }
+.dialog-title-icon {
+  width: var(--space-12);
+  height: var(--space-12);
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--surface-raised);
+  color: var(--warning);
+}
+.dialog-title-icon .icon { width: var(--space-6); height: var(--space-6); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.stack-update-actions { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+.stack-update-actions .btn { width: 100%; }
+.repull-toggle { display: flex; align-items: center; gap: var(--space-3); }
+.repull-toggle span { font-weight: var(--weight-medium); }
+.repull-switch.on { border-color: var(--focus); background: var(--focus); }
 .pull-choices { display: grid; gap: 8px; }
 .pull-choice {
   display: grid;

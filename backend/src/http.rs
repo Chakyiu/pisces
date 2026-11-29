@@ -179,6 +179,8 @@ struct StackBody {
     compose: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     env: Option<Vec<docker::EnvOut>>,
+    #[serde(default)]
+    repull: bool,
 }
 
 #[derive(Serialize)]
@@ -1728,6 +1730,20 @@ async fn update_stack(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+async fn update_compose_up(
+    project: &str,
+    dir: &std::path::Path,
+    candidate: &std::path::Path,
+    env_file: Option<&std::path::Path>,
+    repull: bool,
+    apply_changes: bool,
+) -> Result<(), ApiError> {
+    if repull {
+        stacks::pull(project, dir, candidate, env_file).await?;
+    }
+    stacks::up_without_pull(project, dir, candidate, env_file, apply_changes).await
+}
+
 async fn apply_stack_update(
     state: &AppState,
     endpoint: &Endpoint,
@@ -1771,7 +1787,15 @@ async fn apply_stack_update(
         }
         let candidate = dir.join("compose.yaml.new");
         let env_file = stack_env_for_apply(&dir);
-        if let Err(error) = stacks::up(&project, &dir, &candidate, env_file.as_deref(), false).await
+        if let Err(error) = update_compose_up(
+            &project,
+            &dir,
+            &candidate,
+            env_file.as_deref(),
+            body.repull,
+            false,
+        )
+        .await
         {
             lock(state).keep_failed_create(&endpoint.id, &project, &error.message);
             return Err(error);
@@ -1797,7 +1821,16 @@ async fn apply_stack_update(
     }
     let env_file = stack_env_for_apply(&dir);
     let candidate = dir.join("compose.yaml.new");
-    let apply_result = match stacks::up(&project, &dir, &candidate, env_file.as_deref(), true).await {
+    let apply_result = match update_compose_up(
+        &project,
+        &dir,
+        &candidate,
+        env_file.as_deref(),
+        body.repull,
+        true,
+    )
+    .await
+    {
         Err(error) => Err(error),
         Ok(()) => {
             confirm_update_stayed_up(&project, &dir, &candidate, env_file.as_deref()).await
@@ -3084,6 +3117,7 @@ mod console_tests {
                 project: "../unsafe".to_string(),
                 compose: "services:\n  web:\n    image: nginx\n".to_string(),
                 env: None,
+                repull: false,
             })),
         )
         .await;
@@ -3108,6 +3142,7 @@ mod console_tests {
                 project: "different".to_string(),
                 compose: "services:\n  web:\n    image: nginx\n".to_string(),
                 env: None,
+                repull: false,
             })),
         )
         .await;
