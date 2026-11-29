@@ -36,6 +36,7 @@ export function Icon({ name }: { name: string }) {
     copy: <><rect x="6" y="6" width="7" height="7" rx="1" /><path d="M10 6V4.2A1.2 1.2 0 0 0 8.8 3H4.2A1.2 1.2 0 0 0 3 4.2v4.6A1.2 1.2 0 0 0 4.2 10H6" /></>,
     console: <><rect x="2.5" y="3" width="11" height="10" rx="1" /><path d="m4.5 6 2 2-2 2M8 10h3" /></>,
     settings: <><circle cx="8" cy="8" r="2.2" /><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M3.5 12.5l1.1-1.1M11.4 4.6l1.1-1.1" /></>,
+    warning: <><path d="M8 2.5 14 13H2L8 2.5Z" /><path d="M8 6.2v3.2M8 11.4h.01" /></>,
   };
   return (
     <svg className="icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -145,11 +146,13 @@ export function Empty({ title, body, action }: { title: string; body: string; ac
 
 export function Dialog({
   title,
+  titleIcon,
   onClose,
   children,
   className,
 }: {
   title: string;
+  titleIcon?: ReactNode;
   onClose: () => void;
   children: ReactNode;
   className?: string;
@@ -199,6 +202,7 @@ export function Dialog({
         ref={ref}
         onMouseDown={(event) => event.stopPropagation()}
       >
+        {titleIcon ? <div className="dialog-title-icon">{titleIcon}</div> : null}
         <h2 id="dialog-title">{title}</h2>
         {children}
       </div>

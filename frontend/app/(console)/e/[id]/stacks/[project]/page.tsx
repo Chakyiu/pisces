@@ -65,6 +65,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
   const [pending, setPending] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const [repullUpdate, setRepullUpdate] = useState(true);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [confirmLocalRestart, setConfirmLocalRestart] = useState(false);
   const [remove, setRemove] = useState(false);
@@ -270,10 +271,11 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
     if (composeProblem) return;
     setAlert("");
     setStatus("");
+    setRepullUpdate(true);
     setConfirmUpdate(true);
   }
 
-  async function updateStack() {
+  async function updateStack(repull: boolean) {
     if (composeProblem) {
       setAlert(composeProblem);
       return;
@@ -286,7 +288,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
     try {
       await api(`/api/endpoints/${id}/stacks/${encodeURIComponent(project)}`, {
         method: "PUT",
-        body: { project, compose, env: stackEnvPayload(env) },
+        body: { project, compose, env: stackEnvPayload(env), repull },
         timeoutMs: 310_000,
         failureMessage: LOST_REQUEST,
       });
@@ -446,16 +448,24 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
         </Dialog>
       ) : null}
       {confirmUpdate ? (
-        <Dialog title={adopting ? (detail.origin === "discovered" ? `Replace ${project}?` : `Deploy ${project}?`) : `Update ${project}?`} onClose={() => setConfirmUpdate(false)}>
-          <p>
-            {adopting && detail.origin === "discovered"
-              ? `Pisces will store this Compose file and redeploy ${project} on ${endpointName}, replacing the containers found from labels. Services that this file no longer defines are removed. Named volumes stay.`
-              : `Pisces will redeploy this Compose file on ${endpointName}. Services that this file no longer defines are removed. Named volumes stay.`}
-          </p>
+        <Dialog title="Are you sure?" titleIcon={<Icon name="warning" />} onClose={() => setConfirmUpdate(false)}>
+          <p>Do you want to force an update of the stack?</p>
+          <div className="repull-toggle">
+            <span id="repull-update-label">Re-pull image and redeploy</span>
+            <button
+              className={`switch repull-switch${repullUpdate ? " on" : ""}`}
+              type="button"
+              role="switch"
+              aria-checked={repullUpdate}
+              aria-labelledby="repull-update-label"
+              disabled={pending === "update"}
+              onClick={() => setRepullUpdate((value) => !value)}
+            ><i /></button>
+          </div>
           <StackUpdatePreview beforeCompose={detail.compose ?? ""} compose={compose} savedEnv={savedEnv} env={env} />
           {pending === "update" ? <p className="help" role="status">{status || "Redeploying this stack."}</p> : null}
           {alert ? <p className="field-error" role="alert">{alert}</p> : null}
-          <div className="dialog-actions"><button className="btn" data-focus="first" type="button" onClick={() => setConfirmUpdate(false)}>Cancel</button><button className="btn primary" type="button" disabled={pending === "update" || Boolean(composeProblem)} onClick={() => void updateStack()}>{pending === "update" ? (adopting ? (detail.origin === "discovered" ? "Replacing…" : "Deploying…") : "Updating…") : adopting ? (detail.origin === "discovered" ? "Replace the stack" : "Deploy the stack") : "Update the stack"}</button></div>
+          <div className="dialog-actions stack-update-actions"><button className="btn" data-focus="first" type="button" onClick={() => setConfirmUpdate(false)}>Cancel</button><button className="btn primary" type="button" disabled={pending === "update" || Boolean(composeProblem)} onClick={() => void updateStack(repullUpdate)}>{pending === "update" ? "Updating…" : "Update"}</button></div>
         </Dialog>
       ) : null}
       {confirmDelete ? (

@@ -136,7 +136,26 @@ pub async fn up(
     env_file: Option<&Path>,
     apply_changes: bool,
 ) -> Result<(), ApiError> {
-    run(project, directory, compose_file, env_file, "up", apply_changes).await
+    run(project, directory, compose_file, env_file, "up", apply_changes, None).await
+}
+
+pub async fn up_without_pull(
+    project: &str,
+    directory: &Path,
+    compose_file: &Path,
+    env_file: Option<&Path>,
+    apply_changes: bool,
+) -> Result<(), ApiError> {
+    run(project, directory, compose_file, env_file, "up", apply_changes, Some("never")).await
+}
+
+pub async fn pull(
+    project: &str,
+    directory: &Path,
+    compose_file: &Path,
+    env_file: Option<&Path>,
+) -> Result<(), ApiError> {
+    run(project, directory, compose_file, env_file, "pull", false, None).await
 }
 
 pub async fn down(
@@ -145,7 +164,7 @@ pub async fn down(
     compose_file: &Path,
     env_file: Option<&Path>,
 ) -> Result<(), ApiError> {
-    run(project, directory, compose_file, env_file, "down", false).await
+    run(project, directory, compose_file, env_file, "down", false, None).await
 }
 
 pub async fn start(
@@ -153,7 +172,7 @@ pub async fn start(
     directory: &Path,
     compose_file: &Path,
 ) -> Result<(), ApiError> {
-    run(project, directory, compose_file, None, "start", false).await
+    run(project, directory, compose_file, None, "start", false, None).await
 }
 
 pub async fn stop(
@@ -161,7 +180,7 @@ pub async fn stop(
     directory: &Path,
     compose_file: &Path,
 ) -> Result<(), ApiError> {
-    run(project, directory, compose_file, None, "stop", false).await
+    run(project, directory, compose_file, None, "stop", false, None).await
 }
 
 pub async fn restart(
@@ -171,10 +190,10 @@ pub async fn restart(
     repull: bool,
 ) -> Result<(), ApiError> {
     if repull {
-        run(project, directory, compose_file, None, "pull", false).await?;
-        run(project, directory, compose_file, None, "up", true).await
+        run(project, directory, compose_file, None, "pull", false, None).await?;
+        run(project, directory, compose_file, None, "up", true, None).await
     } else {
-        run(project, directory, compose_file, None, "restart", false).await
+        run(project, directory, compose_file, None, "restart", false, None).await
     }
 }
 
@@ -185,6 +204,7 @@ async fn run(
     env_file: Option<&Path>,
     action: &str,
     apply_changes: bool,
+    pull_policy: Option<&str>,
 ) -> Result<(), ApiError> {
     let mut command = Command::new("docker");
     command
@@ -202,7 +222,7 @@ async fn run(
     if action == "up" {
         command.arg("--detach");
         command.arg("--remove-orphans");
-        command.arg("--pull").arg("missing");
+        command.arg("--pull").arg(pull_policy.unwrap_or("missing"));
         if apply_changes {
             command.arg("--force-recreate");
         }
