@@ -41,7 +41,9 @@ export function StackEnvEditor({
   const [fileError, setFileError] = useState("");
   const external = toDotenv(value);
   // Reload replaces `value` from outside; the bulk buffer otherwise stays on the first load.
-  useEffect(() => { setBulk(external); }, [external]);
+  useEffect(() => {
+    if (toDotenv(parseDotenv(bulk)) !== external) setBulk(external);
+  }, [bulk, external]);
   const [revealed, setRevealed] = useState<Record<number, boolean>>({});
 
   function syncBulk(rows: EnvValue[]) {
@@ -57,7 +59,7 @@ export function StackEnvEditor({
   function applyBulk(text: string) {
     const parsed = parseDotenv(text);
     onChange(parsed);
-    setBulk(toDotenv(parsed));
+    setBulk(text);
     setRevealed({});
   }
 
@@ -107,10 +109,7 @@ export function StackEnvEditor({
             spellCheck={false}
             disabled={disabled}
             value={bulk}
-            onChange={(event) => {
-              setBulk(event.target.value);
-              applyBulk(event.target.value);
-            }}
+            onChange={(event) => applyBulk(event.target.value)}
           />
         </label>
       ) : (
@@ -126,10 +125,12 @@ export function StackEnvEditor({
                 onChange={(event) => updateRow(index, { key: event.target.value })}
               />
               <input
+                key={revealed[index] ? `revealed-${index}` : `masked-${index}`}
                 className="field"
                 aria-label={`Environment variable ${index + 1} value`}
                 placeholder="value"
                 type={revealed[index] ? "text" : "password"}
+                autoComplete="off"
                 disabled={disabled}
                 value={row.value}
                 onChange={(event) => updateRow(index, { value: event.target.value })}
