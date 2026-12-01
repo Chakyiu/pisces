@@ -268,7 +268,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
   }
 
   function requestUpdate() {
-    if (composeProblem) return;
+    if (!dirty || composeProblem) return;
     setAlert("");
     setStatus("");
     setRepullUpdate(true);
@@ -276,6 +276,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
   }
 
   async function updateStack(repull: boolean) {
+    if (!dirty) return;
     if (composeProblem) {
       setAlert(composeProblem);
       return;
@@ -465,7 +466,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
           <StackUpdatePreview beforeCompose={detail.compose ?? ""} compose={compose} savedEnv={savedEnv} env={env} />
           {pending === "update" ? <p className="help" role="status">{status || "Redeploying this stack."}</p> : null}
           {alert ? <p className="field-error" role="alert">{alert}</p> : null}
-          <div className="dialog-actions stack-update-actions"><button className="btn" data-focus="first" type="button" onClick={() => setConfirmUpdate(false)}>Cancel</button><button className="btn primary" type="button" disabled={pending === "update" || Boolean(composeProblem)} onClick={() => void updateStack(repullUpdate)}>{pending === "update" ? "Updating…" : "Update"}</button></div>
+          <div className="dialog-actions stack-update-actions"><button className="btn" data-focus="first" type="button" onClick={() => setConfirmUpdate(false)}>Cancel</button><button className="btn primary" type="button" disabled={pending === "update" || !dirty || Boolean(composeProblem)} onClick={() => void updateStack(repullUpdate)}>{pending === "update" ? "Updating…" : "Update"}</button></div>
         </Dialog>
       ) : null}
       {confirmDelete ? (

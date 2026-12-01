@@ -1744,6 +1744,38 @@ async fn update_compose_up(
     stacks::up_without_pull(project, dir, candidate, env_file, apply_changes).await
 }
 
+fn same_compose_definition(stored: &str, candidate: &str) -> bool {
+    match (
+        serde_yaml::from_str::<serde_yaml::Value>(stored),
+        serde_yaml::from_str::<serde_yaml::Value>(candidate),
+    ) {
+        (Ok(stored), Ok(candidate)) => stored == candidate,
+        _ => false,
+    }
+}
+
+fn same_stack_env(stored: Option<&str>, candidate: Option<&[docker::EnvOut]>) -> bool {
+    let Some(candidate) = candidate else {
+        return true;
+    };
+    let stored_entries = stored.map(stacks::parse_stack_env).unwrap_or_default();
+    let candidate_entries = candidate
+        .iter()
+        .filter(|entry| !entry.key.trim().is_empty())
+        .cloned()
+        .collect::<Vec<_>>();
+    stored_entries == candidate_entries
+}
+
+fn unchanged_stack_definition(
+    stored_compose: &str,
+    stored_env: Option<&str>,
+    body: &StackBody,
+) -> bool {
+    same_compose_definition(stored_compose, &body.compose)
+        && same_stack_env(stored_env, body.env.as_deref())
+}
+
 async fn apply_stack_update(
     state: &AppState,
     endpoint: &Endpoint,
@@ -1756,13 +1788,15 @@ async fn apply_stack_update(
         return Err(ApiError::validation("The stack name cannot be changed."));
     }
     let _apply = state.stack_apply.lock(&endpoint.id, &project).await;
-    let (managed_exists, has_file) = {
+    let (managed_exists, stored_compose, stored_env) = {
         let guard = lock(state);
         (
             guard.stack_exists(&endpoint.id, &project),
-            guard.stack_file(&endpoint.id, &project).is_some(),
+            guard.stack_file(&endpoint.id, &project),
+            guard.stack_env_file(&endpoint.id, &project),
         )
     };
+    let has_file = stored_compose.is_some();
     if !has_file {
         let live_exists = docker::list_stacks("")
             .await?
@@ -1804,6 +1838,11 @@ async fn apply_stack_update(
             .commit_stack_file(&endpoint.id, &project)
             .map_err(ApiError::deploy)?;
         return Ok(());
+    }
+    if let Some(stored_compose) = stored_compose.as_deref() {
+        if unchanged_stack_definition(stored_compose, stored_env.as_deref(), &body) {
+            return Err(ApiError::validation("The stack definition is unchanged."));
+        }
     }
     let dir = lock(state)
         .create_stack_dir(&endpoint.id, &project)
@@ -3149,6 +3188,101 @@ mod console_tests {
         let error = result.unwrap_err();
         assert_eq!(error.code, "validation");
         assert_eq!(error.message, "The stack name cannot be changed.");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unchanged_stack_definition_only_matches_a_semantic_noop() {
+        let stored_compose = "services:\n    web:\n        image: nginx:1.27\n";
+        let candidate_compose = "services:\n  web:\n    image: nginx:1.27\n";
+        let mut body = StackBody {
+            project: "sample".to_string(),
+            compose: candidate_compose.to_string(),
+            env: Some(vec![docker::EnvOut {
+                key: "MODE".to_string(),
+                value: "prod".to_string(),
+            }]),
+            repull: true,
+        };
+        assert!(unchanged_stack_definition(
+            stored_compose,
+            Some("MODE=prod"),
+            &body
+        ));
+
+        body.compose = "services:\n  web:\n    image: nginx:1.28\n".to_string();
+        assert!(!unchanged_stack_definition(
+            stored_compose,
+            Some("MODE=prod"),
+            &body
+        ));
+
+        body.compose = candidate_compose.to_string();
+        body.env = Some(vec![docker::EnvOut {
+            key: "MODE".to_string(),
+            value: "dev".to_string(),
+        }]);
+        assert!(!unchanged_stack_definition(
+            stored_compose,
+            Some("MODE=prod"),
+            &body
+        ));
+
+        body.env = None;
+        assert!(unchanged_stack_definition(
+            stored_compose,
+            Some("MODE=prod"),
+            &body
+        ));
+    }
+
+    #[tokio::test]
+    async fn update_stack_route_rejects_unchanged_definition_before_docker_access() {
+        let (state, dir) = stack_test_state();
+        let stored_compose = "services:\n    web:\n        image: not valid\n";
+        {
+            let guard = lock(&state);
+            guard
+                .create_stack_dir("endpoint-1", "sample")
+                .expect("stack dir");
+            guard
+                .stage_stack_file("endpoint-1", "sample", stored_compose)
+                .expect("stage compose");
+            guard
+                .stage_stack_env("endpoint-1", "sample", "MODE=prod")
+                .expect("stage env");
+            guard
+                .commit_stack_file("endpoint-1", "sample")
+                .expect("commit stack");
+        }
+        let result = update_stack(
+            State(state),
+            Extension(Principal::Browser {
+                username: "operator".to_string(),
+            }),
+            Path(("endpoint-1".to_string(), "sample".to_string())),
+            same_origin_headers(),
+            Ok(Json(StackBody {
+                project: "sample".to_string(),
+                compose: "services:\n  web:\n    image: not valid\n".to_string(),
+                env: Some(vec![docker::EnvOut {
+                    key: "MODE".to_string(),
+                    value: "prod".to_string(),
+                }]),
+                repull: true,
+            })),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "validation");
+        assert_eq!(error.message, "The stack definition is unchanged.");
+        assert!(
+            !dir.join("stacks")
+                .join("endpoint-1")
+                .join("sample")
+                .join("compose.yaml.new")
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
