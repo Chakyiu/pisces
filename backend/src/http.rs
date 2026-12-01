@@ -262,6 +262,8 @@ struct IssueBody {
     ttl_secs: Option<u64>,
     #[serde(default)]
     idle_secs: Option<u64>,
+    #[serde(default)]
+    capability: Option<String>,
 }
 
 fn issue_params_from_body(body: &[u8]) -> Result<access::IssueParams, ApiError> {
@@ -274,9 +276,20 @@ fn issue_params_from_body(body: &[u8]) -> Result<access::IssueParams, ApiError> 
     let idle_secs = parsed.idle_secs.unwrap_or(access::DEFAULT_IDLE_SECS);
     let ttl_secs = access::validate_ttl_secs(ttl_secs).map_err(ApiError::validation)?;
     let idle_secs = access::validate_idle_secs(idle_secs).map_err(ApiError::validation)?;
+    let capability = match parsed.capability.as_deref().unwrap_or("operate") {
+        "locked" => access::AccessTier::Locked,
+        "read" => access::AccessTier::Read,
+        "operate" => access::AccessTier::Operate,
+        _ => {
+            return Err(ApiError::validation(
+                "Capability must be locked, read or operate.",
+            ))
+        }
+    };
     Ok(access::IssueParams {
         ttl_secs,
         idle_secs,
+        capability,
     })
 }
 
@@ -415,9 +428,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/agent/credential",
-            get(get_credential)
-                .post(issue_credential)
-                .delete(revoke_credential),
+            get(get_credential).post(issue_credential),
+        )
+        .route(
+            "/api/agent/credentials",
+            get(list_credentials).post(issue_credential),
+        )
+        .route(
+            "/api/agent/credentials/{id}",
+            axum::routing::delete(revoke_credential),
         )
         .route(
             "/api/ai-access/{id}/{container_id}",
@@ -820,6 +839,18 @@ async fn access_labels(
     labels
 }
 
+async fn list_credentials(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Items<CredentialOut>>, ApiError> {
+    browser_only(&principal)?;
+    let items = access::credential_views(&state.data_dir, access::now())
+        .into_iter()
+        .map(credential_out)
+        .collect();
+    Ok(Json(Items { items }))
+}
+
 async fn get_credential(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -831,8 +862,8 @@ async fn get_credential(
     ))))
 }
 
-/// Issue the one live credential. A previous record is replaced atomically, so
-/// issuing again invalidates whatever the agent had.
+/// Issue one credential without replacing the others. Each stored record
+/// carries its own Locked, Read, or Operate capability.
 async fn issue_credential(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -863,12 +894,13 @@ async fn issue_credential(
 async fn revoke_credential(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     browser_only(&principal)?;
     same_origin_guard(&headers)?;
     let now = access::now();
-    let revoked = access::revoke_credential(&state.data_dir, now).map_err(ApiError::daemon)?;
+    let revoked = access::revoke_credential(&state.data_dir, &id, now).map_err(ApiError::daemon)?;
     if !revoked {
         return Err(ApiError::not_found(
             "There is no agent credential to revoke.",
@@ -2999,31 +3031,37 @@ mod console_tests {
     }
 
     #[test]
-    fn credential_ttl_is_rejected_instead_of_clamped() {
+    fn credential_ttl_and_capability_are_validated() {
         let defaults = issue_params_from_body(b"").unwrap();
-        assert_eq!(defaults.ttl_secs, access::AGENT_CRED_SECS);
+        assert_eq!(defaults.ttl_secs, access::TTL_365D);
         assert_eq!(defaults.idle_secs, access::DEFAULT_IDLE_SECS);
+        assert_eq!(defaults.capability, access::AccessTier::Operate);
         let spaced = issue_params_from_body(b" \n").unwrap();
-        assert_eq!(spaced.ttl_secs, access::TTL_8H);
-        let chosen = issue_params_from_body(br#"{"ttlSecs":604800,"idleSecs":0}"#).unwrap();
-        assert_eq!(chosen.ttl_secs, access::TTL_7D);
+        assert_eq!(spaced.ttl_secs, access::TTL_365D);
+        let chosen = issue_params_from_body(
+            br#"{"ttlSecs":31536000,"idleSecs":0,"capability":"read"}"#,
+        )
+        .unwrap();
+        assert_eq!(chosen.ttl_secs, access::TTL_365D);
         assert_eq!(chosen.idle_secs, 0);
-        let day = issue_params_from_body(br#"{"idleSecs":86400}"#).unwrap();
-        assert_eq!(day.ttl_secs, access::TTL_8H);
-        assert_eq!(day.idle_secs, 86_400);
+        assert_eq!(chosen.capability, access::AccessTier::Read);
+        let locked = issue_params_from_body(br#"{"capability":"locked"}"#).unwrap();
+        assert_eq!(locked.capability, access::AccessTier::Locked);
+        let operate = issue_params_from_body(br#"{"capability":"operate"}"#).unwrap();
+        assert_eq!(operate.capability, access::AccessTier::Operate);
 
         for body in [
             r#"{"ttlSecs":2592001}"#,
             r#"{"ttlSecs":1}"#,
-            r#"{"ttlSecs":28800.5}"#,
-            r#"{"ttlSecs":"8h"}"#,
+            r#"{"ttlSecs":28800}"#,
+            r#"{"ttlSecs":"365d"}"#,
             r#"{"ttlSecs":-1}"#,
-            r#"{"ttl":28800}"#,
+            r#"{"ttl":31536000}"#,
             r#"{"idleSecs":2592001}"#,
-            r#"{"ttlSecs":604800,"idleSecs":2592001}"#,
+            r#"{"capability":"admin"}"#,
         ] {
             let error = issue_params_from_body(body.as_bytes())
-                .expect_err("oversized or unknown durations are rejected");
+                .expect_err("unknown durations and capabilities are rejected");
             assert_eq!(error.status, StatusCode::BAD_REQUEST);
             assert!(!error.message.contains(access::AGENT_PREFIX));
         }
