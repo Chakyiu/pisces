@@ -1686,8 +1686,6 @@ async fn get_stack(
                 entry.value.clear();
             }
         }
-    } else if let Some(compose) = view.compose.as_mut() {
-        *compose = stacks::compose_for_editor(compose);
     }
     Ok(Json(view))
 }

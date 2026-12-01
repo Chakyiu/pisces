@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import { applyComposeTab, composeForEditor } from "../../../../../lib/compose-yaml";
 import { highlightCompose } from "../../../../../lib/compose-highlight";
 
@@ -65,27 +65,14 @@ export function ComposeEditor({
         setFileError("The file was empty.");
         return;
       }
-      onChange(composeForEditor(text));
+      onChange(text);
     } catch {
       setFileError("Could not read that file.");
     }
   }
 
-  function paste(event: ClipboardEvent<HTMLTextAreaElement>) {
-    if (disabled) return;
-    const raw = event.clipboardData.getData("text");
-    if (!raw.trim()) return;
-    const normalized = composeForEditor(raw);
-    if (normalized === raw) return;
-    event.preventDefault();
-    const field = area.current;
-    if (!field) {
-      onChange(normalized);
-      return;
-    }
-    const start = field.selectionStart ?? value.length;
-    const end = field.selectionEnd ?? value.length;
-    onChange(value.slice(0, start) + normalized + value.slice(end));
+  function format() {
+    onChange(composeForEditor(value));
   }
 
   async function copy() {
@@ -109,6 +96,9 @@ export function ComposeEditor({
         <div className="compose-editor-actions">
           <button className="btn" type="button" disabled={disabled} onClick={() => fileInput.current?.click()}>
             Load YAML file
+          </button>
+          <button className="btn" type="button" disabled={!value || disabled} title={value ? "Pretty-print Compose YAML" : "Nothing to format"} onClick={format}>
+            Format
           </button>
           <button className="btn" type="button" disabled={!value || disabled} title={value ? "Copy Compose file" : "Nothing to copy"} onClick={() => void copy()}>
             Copy
@@ -147,7 +137,6 @@ export function ComposeEditor({
             disabled={disabled}
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={onKeyDown}
-            onPaste={paste}
             onScroll={syncScroll}
           />
         </div>

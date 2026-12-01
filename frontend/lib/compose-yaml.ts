@@ -1,6 +1,6 @@
 import yaml from "js-yaml";
 
-/** Present compose text as normalized YAML for the stack editor (mirrors backend `compose_for_editor`). */
+/** Pretty-print compose text as normalized YAML when the user chooses Format. */
 export function composeForEditor(compose: string): string {
   try {
     const value = yaml.load(compose);
