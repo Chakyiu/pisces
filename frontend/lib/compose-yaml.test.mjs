@@ -1,7 +1,7 @@
 // `node --test lib/compose-yaml.test.mjs` from frontend/.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyComposeTab, composeYamlSyntaxError } from "./compose-yaml.ts";
+import { applyComposeTab, composeForEditor, composeYamlSyntaxError } from "./compose-yaml.ts";
 
 test("tab inserts two spaces at the caret", () => {
   const next = applyComposeTab("ab\ncd", 1, 1, false);
@@ -41,4 +41,12 @@ test("invalid compose yaml is reported and valid yaml is not", () => {
   assert.equal(composeYamlSyntaxError("services: ["), "The Compose file is not valid YAML.");
   assert.equal(composeYamlSyntaxError("services:\n  web:\n    image: nginx\n"), "");
   assert.equal(composeYamlSyntaxError("   "), "");
+});
+
+test("compose formatting pretty-prints yaml and leaves invalid yaml unchanged", () => {
+  assert.equal(
+    composeForEditor("{\"services\":{\"web\":{\"image\":\"nginx\"}}}"),
+    "services:\n  web:\n    image: nginx\n",
+  );
+  assert.equal(composeForEditor("services: ["), "services: [");
 });

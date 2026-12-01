@@ -74,14 +74,6 @@ pub fn validate_compose(compose: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Present stored compose as normalized YAML for the web editor.
-pub fn compose_for_editor(compose: &str) -> String {
-    match serde_yaml::from_str::<serde_yaml::Value>(compose) {
-        Ok(value) => serde_yaml::to_string(&value).unwrap_or_else(|_| compose.to_string()),
-        Err(_) => compose.to_string(),
-    }
-}
-
 pub fn validate_stack_env(entries: &[EnvOut]) -> Result<(), ApiError> {
     for entry in entries {
         if entry.key.is_empty()
@@ -413,20 +405,6 @@ mod tests {
         assert!(validate_compose("services:\n  web:\n    env_file: stack.env\n").is_ok());
         assert!(validate_compose("# comment only\n").is_err());
         assert!(validate_compose(&"x".repeat(MAX_COMPOSE_BYTES + 1)).is_err());
-    }
-
-    #[test]
-    fn compose_for_editor_normalizes_yaml() {
-        let json = "{\"services\":{\"web\":{\"image\":\"nginx\"}}}";
-        let yaml = compose_for_editor(json);
-        assert!(yaml.contains("services:"));
-        assert!(yaml.contains("image: nginx"));
-    }
-
-    #[test]
-    fn editor_normalization_keeps_a_changed_image() {
-        let shown = compose_for_editor("services:\n  web:\n    image: nginx:1.27\n");
-        assert!(shown.contains("nginx:1.27"), "{shown}");
     }
 
     #[test]
