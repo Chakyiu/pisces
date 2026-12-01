@@ -181,6 +181,10 @@ export function ContainerAiAccess({
           })}
         </div>
         <p className="ai-help">{current.help}</p>
+        <p className="ai-help">
+          This policy is the container ceiling. The agent token presenting the request must carry
+          at least the same capability, so a Read token cannot use an Operate container grant.
+        </p>
         <p className="ai-help">Your browser session is unrestricted in every state.</p>
         {value.forcedLocked ? (
           <p className="ai-help">Set by Pisces. Not editable while that mount exists.</p>

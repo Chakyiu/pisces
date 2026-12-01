@@ -161,7 +161,7 @@ export type AgentCredential = {
   ttlSecs: number;
   idleSecs: number;
   idleDeadline: number | null;
-  accessTier: "read" | "operate";
+  accessTier: "locked" | "read" | "operate";
   state: "active" | "expired" | "revoked" | "idle" | "none";
 };
 

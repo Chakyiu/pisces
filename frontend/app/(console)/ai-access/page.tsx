@@ -10,33 +10,28 @@ import { AiAccessTabs } from "../../../components/ai-access-tabs";
 import { PageFrame, useConsole } from "../../../components/shell";
 
 type Counts = { read: number; operate: number; locked: number };
+type Capability = AgentCredential["accessTier"];
 
-// Same steps the API accepts: 8h, 24h, 7d, 30d. Other values are rejected.
-const TTL_CHOICES = [
-  { secs: 8 * 60 * 60, label: "8 hours" },
-  { secs: 24 * 60 * 60, label: "24 hours" },
-  { secs: 7 * 24 * 60 * 60, label: "7 days" },
-  { secs: 30 * 24 * 60 * 60, label: "30 days" },
-] as const;
+const CAPABILITY_CHOICES: { value: Capability; label: string; help: string }[] = [
+  {
+    value: "locked",
+    label: "Locked",
+    help: "The token can list endpoints and container rows only. No details, logs, or changes.",
+  },
+  {
+    value: "read",
+    label: "Read",
+    help: "The token can read logs and non-secret details where the container policy allows it. It cannot create proposals.",
+  },
+  {
+    value: "operate",
+    label: "Operate",
+    help: "Everything in Read, plus lifecycle and settings proposals where the container policy allows Operate.",
+  },
+];
 
-const READ_ONLY_TTL = 24 * 60 * 60;
-
-function ttlLabel(secs: number): string {
-  const known = TTL_CHOICES.find((choice) => choice.secs === secs);
-  if (known) return known.label;
-  if (secs > 0 && secs % 86400 === 0) {
-    const days = secs / 86400;
-    return `${days} day${days === 1 ? "" : "s"}`;
-  }
-  if (secs > 0 && secs % 3600 === 0) {
-    const hours = secs / 3600;
-    return `${hours} hour${hours === 1 ? "" : "s"}`;
-  }
-  return secs > 0 ? `${secs} seconds` : "—";
-}
-
-function tierLabel(tier: AgentCredential["accessTier"]): string {
-  return tier === "operate" ? "Operate" : "Read";
+function capabilityLabel(tier: Capability): string {
+  return tier === "operate" ? "Operate" : tier === "read" ? "Read" : "Locked";
 }
 
 function statusLabel(state: AgentCredential["state"]): string {
@@ -61,6 +56,13 @@ function idleSeconds(text: string): number | null {
   return days * 86400;
 }
 
+function ttlLabel(secs: number): string {
+  if (secs === 365 * 86400) return "365 days";
+  if (secs > 0 && secs % 86400 === 0) return `${secs / 86400} days`;
+  if (secs > 0 && secs % 3600 === 0) return `${secs / 3600} hours`;
+  return secs > 0 ? `${secs} seconds` : "—";
+}
+
 export default function AiAccessPage() {
   return (
     <PageFrame title="AI access" crumbs={[{ label: "AI access" }]}>
@@ -71,15 +73,15 @@ export default function AiAccessPage() {
 
 function CredentialScreen() {
   const { endpoints, username } = useConsole();
-  const [credential, setCredential] = useState<AgentCredential | null>(null);
+  const [credentials, setCredentials] = useState<AgentCredential[]>([]);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [message, setMessage] = useState("");
   const [attempts, setAttempts] = useState(0);
   const [at, setAt] = useState<Date | undefined>();
   const [issued, setIssued] = useState<IssuedCredential | null>(null);
-  const [revokeOpen, setRevokeOpen] = useState(false);
+  const [revoking, setRevoking] = useState<AgentCredential | null>(null);
   const [chooserOpen, setChooserOpen] = useState(false);
-  const [ttlSecs, setTtlSecs] = useState<number>(TTL_CHOICES[0].secs);
+  const [capability, setCapability] = useState<Capability>("read");
   const [idleDays, setIdleDays] = useState("7");
   const [busy, setBusy] = useState("");
   const [alert, setAlert] = useState("");
@@ -92,8 +94,8 @@ function CredentialScreen() {
     if (retry) setAttempts((n) => n + 1);
     setStatus("loading");
     try {
-      const body = await api<AgentCredential>("/api/agent/credential");
-      setCredential(body);
+      const body = await api<{ items: AgentCredential[] }>("/api/agent/credentials");
+      setCredentials(body.items);
       setStatus("ready");
     } catch (err) {
       setMessage(err instanceof ApiError ? err.message : "The API did not answer within 10 seconds. Nothing on this page was changed.");
@@ -143,13 +145,13 @@ function CredentialScreen() {
     void collect();
     void proposals();
     return () => { live = false; };
-  }, [endpoints, credential]);
+  }, [endpoints, credentials]);
 
   function openChooser() {
-    setTtlSecs(TTL_CHOICES[0].secs);
+    setCapability("read");
     setIdleDays("7");
     setAlert("");
-    setRevokeOpen(false);
+    setRevoking(null);
     setChooserOpen(true);
   }
 
@@ -162,13 +164,12 @@ function CredentialScreen() {
     setBusy("issue");
     setAlert("");
     try {
-      const body = await api<IssuedCredential>("/api/agent/credential", {
+      const body = await api<IssuedCredential>("/api/agent/credentials", {
         method: "POST",
-        body: { ttlSecs, idleSecs: idle },
+        body: { idleSecs: idle, capability },
       });
       setIssued(body);
       setChooserOpen(false);
-      setRevokeOpen(false);
       await load(false);
     } catch (err) {
       setAlert(err instanceof ApiError ? err.message : "The API did not answer within 10 seconds. Nothing changed.");
@@ -201,29 +202,31 @@ function CredentialScreen() {
   }
 
   async function revoke() {
+    if (!revoking) return;
     setBusy("revoke");
     setAlert("");
     try {
-      await api("/api/agent/credential", { method: "DELETE" });
-      setRevokeOpen(false);
+      await api(`/api/agent/credentials/${encodeURIComponent(revoking.id)}`, { method: "DELETE" });
+      setRevoking(null);
       await load(false);
     } catch (err) {
       const text = err instanceof ApiError ? err.message : "The API did not answer within 10 seconds.";
-      setRevokeOpen(false);
+      setRevoking(null);
       setAlert(`Revoke failed. ${text}`);
     } finally {
       setBusy("");
     }
   }
 
-  const state = credential?.state ?? "none";
   const open = counts ? `${counts.read} Read · ${counts.operate} Operate · ${counts.locked} Locked` : "—";
+  const activeOperate = credentials.some((item) => item.state === "active" && item.accessTier === "operate");
+  const selectedCapability = CAPABILITY_CHOICES.find((item) => item.value === capability) ?? CAPABILITY_CHOICES[1];
 
   return (
     <div className="stack">
       <AiAccessTabs pending={pending} />
       {alert ? <div className="alert bad" role="alert">{alert}</div> : null}
-      {status === "loading" && !credential ? <Loading noun="agent credential" /> : null}
+      {status === "loading" && credentials.length === 0 ? <Loading noun="agent credentials" /> : null}
       {status === "error" ? (
         <ErrorState
           title="The Pisces API did not answer within 10 seconds. Nothing on this page was changed."
@@ -233,80 +236,67 @@ function CredentialScreen() {
           onRetry={() => void load(true)}
         />
       ) : null}
-      {status === "ready" && credential ? (
+      {status === "ready" ? (
         <section className="widget">
           <div className="widget-head">
-            <div className="widget-title"><Icon name="user" /> Agent credential</div>
+            <div className="widget-title"><Icon name="user" /> Agent credentials</div>
             <div className="grow" />
-            {state === "active" ? (
-              <>
-                <button className="btn" type="button" disabled={Boolean(busy)} onClick={openChooser}>
-                  {busy === "issue" ? "Issuing…" : "Replace credential"}
-                </button>
-                <button className="btn danger" type="button" disabled={Boolean(busy)} onClick={() => setRevokeOpen(true)}>
-                  Revoke credential
-                </button>
-              </>
-            ) : null}
-            {state === "expired" || state === "revoked" || state === "idle" ? (
-              <button className="btn primary" type="button" disabled={Boolean(busy)} onClick={openChooser}>
-                {busy === "issue" ? "Issuing…" : "Issue new credential"}
-              </button>
-            ) : null}
-            {state === "none" ? (
-              <button className="btn primary" type="button" disabled={Boolean(busy)} onClick={openChooser}>
-                {busy === "issue" ? "Issuing…" : "Issue credential"}
-              </button>
-            ) : null}
+            <button className="btn primary" type="button" disabled={Boolean(busy)} onClick={openChooser}>
+              {busy === "issue" ? "Issuing…" : "Issue credential"}
+            </button>
           </div>
           <p className="ai-help" style={{ padding: "0 16px" }}>
-            One credential at a time. Pisces keeps a verifier, never the secret.
+            Every token expires 365 days after issue and carries one capability: Locked, Read, or Operate.
+            Issuing a token does not replace or revoke the others. Pisces keeps verifiers, never secrets.
           </p>
-          {state === "expired" || state === "idle" ? (
-            <div className="alert" role="alert" style={{ margin: "0 16px 12px" }}>
-              <strong>Agent calls are refused.</strong>
-              <p>
-                {state === "idle"
-                  ? "This credential passed its idle deadline. Container access settings are unchanged and apply again as soon as you issue a new credential."
-                  : "Every request with this credential now fails closed. Container access settings are unchanged and apply again as soon as you issue a new credential."}
-              </p>
-            </div>
-          ) : null}
-          {state === "none" ? (
+          {credentials.length === 0 ? (
             <p className="ai-help" style={{ padding: "0 16px 16px" }}>
-              No agent can call this install until you issue a credential. Choose 8 hours, 24 hours,
-              7 days, or 30 days. A lifetime longer than 24 hours is Read only.
+              No agent can call this install until you issue a credential.
             </p>
           ) : (
-            <div className="facts" style={{ padding: "0 16px 16px" }}>
-              <div className="fact">
-                <span>Status</span>
-                <strong>{statusLabel(state)}</strong>
-              </div>
-              <Fact label="Credential ID" value={credential.id} mono />
-              <Fact label="Issued" value={atTime(credential.issuedAt)} />
-              <Fact label="TTL" value={ttlLabel(credential.ttlSecs)} />
-              <Fact
-                label="Expires"
-                value={state === "active" ? `${atTime(credential.expiresAt)} (${left(credential.expiresAt)})` : atTime(credential.expiresAt)}
-              />
-              <Fact
-                label="Idle deadline"
-                value={credential.idleDeadline ? `${atTime(credential.idleDeadline)} (${left(credential.idleDeadline)})` : "Disabled"}
-              />
-              <Fact label="Last used" value={credential.lastUsedAt ? atTime(credential.lastUsedAt) : "Never"} />
-              <Fact label="Access tier" value={tierLabel(credential.accessTier)} />
-              <Fact label="Containers open" value={open} />
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Credential</th>
+                    <th>Capability</th>
+                    <th>Status</th>
+                    <th>Expires</th>
+                    <th>Idle deadline</th>
+                    <th>Last used</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {credentials.map((item) => (
+                    <tr key={item.id}>
+                      <td className="cell-secondary mono" title={item.id}>{item.id}</td>
+                      <td className="cell-status">{capabilityLabel(item.accessTier)}</td>
+                      <td className="cell-status">{statusLabel(item.state)}</td>
+                      <td className="cell-secondary" title={`TTL ${ttlLabel(item.ttlSecs)}`}>
+                        {item.state === "active" ? `${atTime(item.expiresAt)} (${left(item.expiresAt)})` : atTime(item.expiresAt)}
+                      </td>
+                      <td className="cell-secondary">{item.idleDeadline ? `${atTime(item.idleDeadline)} (${left(item.idleDeadline)})` : "Disabled"}</td>
+                      <td className="cell-secondary">{item.lastUsedAt ? atTime(item.lastUsedAt) : "Never"}</td>
+                      <td className="cell-action">
+                        <button
+                          className="btn danger"
+                          type="button"
+                          disabled={Boolean(busy) || item.state === "revoked"}
+                          onClick={() => setRevoking(item)}
+                        >
+                          Revoke
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
-          {state === "active" && credential.accessTier === "read" ? (
-            <p className="ai-help" style={{ padding: "0 16px 16px" }}>
-              This lifetime is longer than 24 hours, so the credential is Read only. Restart, stop,
-              remove, and other changes are refused.
-            </p>
-          ) : null}
           <p className="ai-help" style={{ padding: "0 16px 16px" }}>
-            Your own sign-in secrets are not managed here and are never displayed in Pisces.
+            Containers open by policy: {open}. A token capability and a container policy both have to allow access;
+            the narrower one wins. Your own sign-in secrets are not managed here and are never displayed in Pisces.
           </p>
         </section>
       ) : null}
@@ -357,7 +347,7 @@ function CredentialScreen() {
           )}
         </section>
       ) : null}
-      {status === "ready" && credential?.state === "active" ? (
+      {status === "ready" && (activeOperate || pending > 0) ? (
         <p className="ai-help">
           <Link className="ai-link" href="/ai-access/proposals">
             {pending === 0 ? "Open the proposal queue." : `Review ${pending} pending proposal${pending === 1 ? "" : "s"}.`}
@@ -368,22 +358,23 @@ function CredentialScreen() {
         <Dialog title="Issue an agent credential" onClose={() => setChooserOpen(false)}>
           <>
             <p>
-              One credential at a time. Issuing replaces whatever is current, and the previous secret
-              stops working immediately.
+              The token expires 365 days after it is issued. Choose the capability this token carries;
+              existing tokens keep their own capability and stay valid.
             </p>
             <label className="label">
-              Lifetime
+              Capability
               <select
                 className="select"
                 data-focus="first"
-                value={ttlSecs}
-                onChange={(event) => setTtlSecs(Number(event.target.value))}
+                value={capability}
+                onChange={(event) => setCapability(event.target.value as Capability)}
               >
-                {TTL_CHOICES.map((choice) => (
-                  <option key={choice.secs} value={choice.secs}>{choice.label}</option>
+                {CAPABILITY_CHOICES.map((choice) => (
+                  <option key={choice.value} value={choice.value}>{choice.label}</option>
                 ))}
               </select>
             </label>
+            <p className="help">{selectedCapability.help}</p>
             <label className="label">
               Idle expiry (days)
               <input
@@ -394,15 +385,9 @@ function CredentialScreen() {
               />
             </label>
             <p className="help">
-              0 disables idle expiry. The credential still ends at its absolute expiry. The default
+              0 disables idle expiry. The credential still ends at its absolute 365-day expiry. The default
               is 7 days without a successful use.
             </p>
-            {ttlSecs > READ_ONLY_TTL ? (
-              <p className="help">
-                A lifetime longer than 24 hours is Read only. Restart, stop, remove, and other
-                changes are refused.
-              </p>
-            ) : null}
             <div className="dialog-actions">
               <button className="btn" type="button" onClick={() => setChooserOpen(false)}>Cancel</button>
               <button className="btn primary" type="button" disabled={Boolean(busy)} onClick={() => void issue()}>
@@ -413,19 +398,15 @@ function CredentialScreen() {
         </Dialog>
       ) : null}
       {issued ? <IssuedDialog issued={issued} onDone={() => setIssued(null)} /> : null}
-      {revokeOpen ? (
-        <Dialog title="Revoke the agent credential?" onClose={() => setRevokeOpen(false)}>
+      {revoking ? (
+        <Dialog title="Revoke this agent credential?" onClose={() => setRevoking(null)}>
           <>
             <p>
-              Agent calls stop at once and the {pending} pending proposal{pending === 1 ? "" : "s"} {pending === 1 ? "is" : "are"} rejected.
-              Your browser session keeps working, and no container&apos;s Locked, Read, or
-              Operate setting changes.
+              Calls with {revoking.id} stop at once. Other credentials keep their own capability and validity.
+              Your browser session keeps working, and no container&apos;s Locked, Read, or Operate setting changes.
             </p>
             <div className="dialog-actions">
-              <button className="btn" data-focus="first" type="button" onClick={() => setRevokeOpen(false)}>Cancel</button>
-              <button className="btn" type="button" disabled={Boolean(busy)} onClick={openChooser}>
-                Revoke and issue a replacement
-              </button>
+              <button className="btn" data-focus="first" type="button" onClick={() => setRevoking(null)}>Cancel</button>
               <button className="btn danger" type="button" disabled={Boolean(busy)} onClick={() => void revoke()}>
                 {busy === "revoke" ? "Revoking…" : "Revoke"}
               </button>
@@ -443,15 +424,6 @@ function CredentialScreen() {
 }
 
 type OpenRow = AiAccessItem & { endpointId: string; endpointName: string };
-
-function Fact({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
-  return (
-    <div className="fact">
-      <span>{label}</span>
-      <strong className={mono ? "mono" : undefined} title={value}>{value}</strong>
-    </div>
-  );
-}
 
 function IssuedDialog({ issued, onDone }: { issued: IssuedCredential; onDone: () => void }) {
   const [saved, setSaved] = useState(false);
@@ -479,7 +451,7 @@ function IssuedDialog({ issued, onDone }: { issued: IssuedCredential; onDone: ()
         </div>
         <p className="ai-help">
           Expires {atTime(issued.expiresAt)} ({left(issued.expiresAt)}). TTL {ttlLabel(issued.ttlSecs)}.
-          Access tier {tierLabel(issued.accessTier)}. Idle deadline{" "}
+          Capability {capabilityLabel(issued.accessTier)}. Idle deadline{" "}
           {issued.idleDeadline ? `${atTime(issued.idleDeadline)} (${left(issued.idleDeadline)})` : "disabled"}.
           Store it in the agent&apos;s own configuration. Do not put it in a container environment
           variable, a Docker label, or a shared log.

@@ -9,7 +9,7 @@ description: >
 
 # Pisces AI MCP
 
-Stdio MCP server for the **Pisces agent API**. It sends `Authorization: Bearer pisces_agent_…`, honors per-container AI policies, and turns lifecycle changes into **proposals** the operator confirms in the browser.
+Stdio MCP server for the **Pisces agent API**. It sends `Authorization: Bearer pisces_agent_…`, is limited by that token's Locked, Read, or Operate capability and by per-container AI policies, and turns lifecycle changes into **proposals** the operator confirms in the browser.
 
 This is the control path for “AI access” in Pisces. The sibling `skills/docker` server talks to the Docker Engine API directly and bypasses Pisces login, policies, and the proposal queue.
 
