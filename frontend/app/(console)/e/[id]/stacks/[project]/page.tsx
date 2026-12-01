@@ -316,6 +316,8 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
       setError("");
       setNotFound(false);
       setStatus(success);
+      setTab("stack");
+      router.replace(`/e/${id}/stacks/${encodeURIComponent(project)}?tab=stack`);
     } finally {
       setPending("");
     }
