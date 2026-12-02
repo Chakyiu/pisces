@@ -442,6 +442,10 @@ pub fn router(state: AppState) -> Router {
             "/api/ai-access/{id}/{container_id}",
             get(get_ai_access).put(put_ai_access),
         )
+        .route(
+            "/api/ai-access/stacks/{id}/{project}",
+            get(get_stack_ai_access).put(put_stack_ai_access),
+        )
         .route("/api/ai-access/{id}", get(list_ai_access))
         .route("/api/proposals", get(list_proposals))
         .route("/api/proposals/{id}/confirm", post(confirm_proposal))
@@ -745,40 +749,102 @@ async fn reference_state(
     ))
 }
 
-/// Every service in a stack must pass the same bar the agent needs for a single
-/// container. A stack is never a way around a per-container decision.
-async fn stack_guard(
+fn locked_stack_access_error(value: &AccessState) -> ApiError {
+    let reason = if value.reason.is_empty() {
+        "This stack is locked for the agent.".to_string()
+    } else {
+        format!(
+            "This stack is locked for the agent because {}.",
+            value.reason
+        )
+    };
+    ApiError::forbidden(format!("The agent has no access. {reason}"))
+}
+
+fn require_stack_access_read(value: &AccessState) -> Result<(), ApiError> {
+    if value.state.allows_read() {
+        Ok(())
+    } else {
+        Err(locked_stack_access_error(value))
+    }
+}
+
+fn require_stack_access_operate(value: &AccessState) -> Result<(), ApiError> {
+    if value.state.allows_operate() {
+        Ok(())
+    } else if value.state.allows_read() {
+        Err(ApiError::forbidden(
+            "This stack is read-only for the agent. Change the policy to Operate first.",
+        ))
+    } else {
+        Err(locked_stack_access_error(value))
+    }
+}
+
+/// A high-risk service force-locks the whole stack, just as it force-locks
+/// that service as a container. Ordinary per-container policies still govern
+/// container-scoped routes; the stack policy governs stack-scoped routes.
+async fn stack_forced_lock(
+    state: &AppState,
+    project: &str,
+) -> Result<Option<access::ForcedLock>, ApiError> {
+    let Some(stack) = docker::list_stacks("")
+        .await?
+        .into_iter()
+        .find(|stack| stack.project == project)
+    else {
+        return Ok(None);
+    };
+    for container in stack.containers {
+        let live = docker::live_access(&container.id).await?;
+        let forced = access::forced_lock(&state.data_dir, &live);
+        if forced.locked {
+            return Ok(Some(forced));
+        }
+    }
+    Ok(None)
+}
+
+async fn stack_access(
     state: &AppState,
     endpoint_id: &str,
     project: &str,
-    operate: bool,
+) -> Result<AccessState, ApiError> {
+    let policy = access::load_stack_policy(&state.data_dir);
+    if let Some(forced) = stack_forced_lock(state, project).await? {
+        return Ok(AccessState {
+            state: access::State::Locked,
+            forced: true,
+            reason: forced.reason,
+            mount: forced.mount,
+            readable: policy.readable,
+        });
+    }
+    Ok(AccessState {
+        state: access::stack_policy_state(&policy, endpoint_id, project),
+        forced: false,
+        reason: String::new(),
+        mount: None,
+        readable: policy.readable,
+    })
+}
+
+async fn require_stack_read(
+    state: &AppState,
+    endpoint_id: &str,
+    project: &str,
 ) -> Result<(), ApiError> {
-    let stack = docker::list_stacks("")
-        .await?
-        .into_iter()
-        .find(|stack| stack.project == project);
-    // A stack with no live service cannot be checked, so it fails closed rather
-    // than skipping the per-service decision.
-    let Some(stack) = stack else {
-        return Err(ApiError::forbidden(
-            "This stack has no running services, so its AI access cannot be verified.",
-        ));
-    };
-    if stack.containers.is_empty() {
-        return Err(ApiError::forbidden(
-            "This stack has no running services, so its AI access cannot be verified.",
-        ));
-    }
-    for container in stack.containers {
-        let live = docker::live_access(&container.id).await?;
-        let value = access_for(state, endpoint_id, &container.id, &live).await;
-        if operate {
-            require_access_operate(&value)?;
-        } else {
-            require_access_read(&value)?;
-        }
-    }
-    Ok(())
+    let value = stack_access(state, endpoint_id, project).await?;
+    require_stack_access_read(&value)
+}
+
+async fn require_stack_operate(
+    state: &AppState,
+    endpoint_id: &str,
+    project: &str,
+) -> Result<(), ApiError> {
+    let value = stack_access(state, endpoint_id, project).await?;
+    require_stack_access_operate(&value)
 }
 
 fn refusal_for(
@@ -963,6 +1029,81 @@ async fn put_ai_access(
             container_id: live.canonical_id(&container_id).to_string(),
             endpoint_id: endpoint.id.clone(),
             container_name: live.name.clone(),
+            state: requested,
+            updated_at: access::now(),
+            updated_by: username,
+        },
+    )
+    .map_err(ApiError::daemon)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn stack_known(state: &AppState, endpoint_id: &str, project: &str) -> Result<bool, ApiError> {
+    if lock(state).stack_exists(endpoint_id, project) {
+        return Ok(true);
+    }
+    Ok(docker::list_stacks("")
+        .await?
+        .into_iter()
+        .any(|stack| stack.project == project))
+}
+
+async fn get_stack_ai_access(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, project)): Path<(String, String)>,
+) -> Result<Json<AiAccessOut>, ApiError> {
+    browser_only(&principal)?;
+    let endpoint = require_docker(&state, &id)?;
+    stacks::validate_project_name(&project)?;
+    if !stack_known(&state, &endpoint.id, &project).await? {
+        return Err(ApiError::not_found(format!("{project} was not found.")));
+    }
+    let value = stack_access(&state, &endpoint.id, &project).await?;
+    Ok(Json(ai_access_out(value)))
+}
+
+async fn put_stack_ai_access(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, project)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Json<AiAccessBody>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    browser_only(&principal)?;
+    same_origin_guard(&headers)?;
+    let body = take_json(body)?;
+    let requested = match body.state.trim() {
+        "locked" => access::State::Locked,
+        "read" => access::State::Read,
+        "operate" => access::State::Operate,
+        _ => {
+            return Err(ApiError::validation(
+                "State must be locked, read or operate.",
+            ))
+        }
+    };
+    let username = match &principal {
+        Principal::Browser { username } => username.clone(),
+        Principal::Agent { .. } => String::new(),
+    };
+    let endpoint = require_docker(&state, &id)?;
+    stacks::validate_project_name(&project)?;
+    if !stack_known(&state, &endpoint.id, &project).await? {
+        return Err(ApiError::not_found(format!("{project} was not found.")));
+    }
+    let value = stack_access(&state, &endpoint.id, &project).await?;
+    if value.forced {
+        return Err(ApiError::conflict(format!(
+            "Forced lock: {}. Revoke the access on the host; the policy cannot override it.",
+            value.reason
+        )));
+    }
+    access::remember_stack_policy(
+        &state.data_dir,
+        access::StackPolicyEntry {
+            endpoint_id: endpoint.id.clone(),
+            project,
             state: requested,
             updated_at: access::now(),
             updated_by: username,
@@ -1274,11 +1415,23 @@ async fn execute_proposal(state: &AppState, proposal: &access::Proposal) -> Resu
                 .project
                 .clone()
                 .unwrap_or_else(|| body.project.clone());
-            stack_guard(state, &endpoint.id, &project, true).await?;
+            require_stack_operate(state, &endpoint.id, &project).await?;
             let reachable = reachable_map(state, &endpoint.id).await;
             let mutation = access::mutation_from_compose(&body.compose);
             refusal_for(state, &mutation, &reachable)?;
             apply_stack_update(state, &endpoint, project, body).await
+        }
+        "stack-start" | "stack-stop" | "stack-restart" => {
+            let project = proposal.project.clone().unwrap_or_default();
+            stacks::validate_project_name(&project)?;
+            require_stack_operate(state, &endpoint.id, &project).await?;
+            let action = proposal.action.trim_start_matches("stack-");
+            let repull = proposal
+                .payload
+                .get("repull")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            apply_stack_lifecycle(state, &endpoint, &project, action, repull).await
         }
         _ => Err(ApiError::validation("Unknown proposal action.")),
     }
@@ -1466,19 +1619,11 @@ async fn list_stacks(
     // lives across an await (a MutexGuard is not Send).
     let mut items = stack_views(&state, &endpoint.id, live, &q);
     if principal.is_agent() {
-        // A stack is only visible when every service in it is readable; the
-        // locked members stay out of the answer entirely.
+        // Locked means no stack content at all, not even a list row.
         let mut allowed = Vec::with_capacity(items.len());
         for stack in items {
-            let mut readable = true;
-            for container in &stack.containers {
-                let value = container_access(&state, &endpoint.id, &container.id).await?;
-                if !value.state.allows_read() {
-                    readable = false;
-                    break;
-                }
-            }
-            if readable {
+            let value = stack_access(&state, &endpoint.id, &stack.project).await?;
+            if value.state.allows_read() {
                 allowed.push(stack);
             }
         }
@@ -1670,7 +1815,7 @@ async fn get_stack(
         return Err(ApiError::not_found(format!("{project} was not found.")));
     }
     if principal.is_agent() {
-        stack_guard(&state, &endpoint.id, &project, false).await?;
+        require_stack_read(&state, &endpoint.id, &project).await?;
     }
     let mut view = if let Some(stack) = stack {
         let ids: std::collections::HashSet<String> = stack
@@ -1737,7 +1882,7 @@ async fn update_stack(
         if body.project != project {
             return Err(ApiError::validation("The stack name cannot be changed."));
         }
-        stack_guard(&state, &endpoint.id, &project, true).await?;
+        require_stack_operate(&state, &endpoint.id, &project).await?;
         let reachable = reachable_map(&state, &endpoint.id).await;
         let mutation = access::mutation_from_compose(&body.compose);
         refusal_for(&state, &mutation, &reachable)?;
@@ -2026,39 +2171,109 @@ async fn stack_compose_lifecycle(
     }
 }
 
+/// Confirmation of a stack lifecycle proposal mirrors the console: a stored
+/// Compose file drives the whole project, while a discovered stack acts on the
+/// containers currently labelled with that project.
+async fn apply_stack_lifecycle(
+    state: &AppState,
+    endpoint: &Endpoint,
+    project: &str,
+    action: &str,
+    repull: bool,
+) -> Result<(), ApiError> {
+    if lock(state).stack_file(&endpoint.id, project).is_some() {
+        return stack_compose_lifecycle(state, endpoint, project, action, repull).await;
+    }
+    let stack = docker::list_stacks("")
+        .await?
+        .into_iter()
+        .find(|stack| stack.project == project)
+        .ok_or_else(|| ApiError::not_found(format!("{project} was not found.")))?;
+    let up = |state: &str| matches!(state, "running" | "restarting");
+    let targets: Vec<_> = stack
+        .containers
+        .into_iter()
+        .filter(|container| match action {
+            "start" => !up(&container.state),
+            "stop" => up(&container.state),
+            _ => true,
+        })
+        .collect();
+    for container in targets {
+        match action {
+            "start" => docker::start_container(&container.id).await?,
+            "stop" => docker::stop_container(&container.id).await?,
+            "restart" => docker::restart_container(&container.id).await?,
+            _ => return Err(ApiError::validation("Unknown stack action.")),
+        }
+    }
+    Ok(())
+}
+
 async fn stack_start(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path((id, project)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<StatusCode, ApiError> {
-    let endpoint = require_docker(&state, &id)?;
-    same_origin_guard(&headers)?;
-    stack_compose_lifecycle(&state, &endpoint, &project, "start", false).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<Response, ApiError> {
+    stack_action_route(&state, &principal, &id, &project, "start", false, &headers).await
 }
 
 async fn stack_stop(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path((id, project)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<StatusCode, ApiError> {
-    let endpoint = require_docker(&state, &id)?;
-    same_origin_guard(&headers)?;
-    stack_compose_lifecycle(&state, &endpoint, &project, "stop", false).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<Response, ApiError> {
+    stack_action_route(&state, &principal, &id, &project, "stop", false, &headers).await
 }
 
 async fn stack_restart(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path((id, project)): Path<(String, String)>,
     headers: HeaderMap,
     body: Result<Json<StackRepullBody>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    let endpoint = require_docker(&state, &id)?;
-    same_origin_guard(&headers)?;
+) -> Result<Response, ApiError> {
     let repull = body.map(|Json(body)| body.repull).unwrap_or(false);
-    stack_compose_lifecycle(&state, &endpoint, &project, "restart", repull).await?;
-    Ok(StatusCode::NO_CONTENT)
+    stack_action_route(
+        &state, &principal, &id, &project, "restart", repull, &headers,
+    )
+    .await
+}
+
+/// The browser applies a stack lifecycle action immediately. An agent with an
+/// Operate stack policy only queues it; confirmation re-checks the live policy.
+async fn stack_action_route(
+    state: &AppState,
+    principal: &Principal,
+    endpoint_id: &str,
+    project: &str,
+    action: &str,
+    repull: bool,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let endpoint = require_docker(state, endpoint_id)?;
+    stacks::validate_project_name(project)?;
+    if principal.is_agent() {
+        require_stack_operate(state, &endpoint.id, project).await?;
+        return propose(
+            state,
+            principal,
+            access::ProposalRequest {
+                action: format!("stack-{action}"),
+                endpoint_id: endpoint.id,
+                container_id: None,
+                container_name: None,
+                project: Some(project.to_string()),
+                payload: serde_json::json!({ "action": action, "repull": repull }),
+            },
+        )
+        .await;
+    }
+    same_origin_guard(headers)?;
+    stack_compose_lifecycle(state, &endpoint, project, action, repull).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn delete_stack(
@@ -2105,6 +2320,7 @@ async fn delete_stack(
             docker::remove_container(&container.id).await?;
         }
     }
+    access::forget_stack_policy(&state.data_dir, &endpoint.id, &project);
     Ok(StatusCode::NO_CONTENT)
 }
 
