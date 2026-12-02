@@ -158,6 +158,10 @@ export function Dialog({
   className?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   useEffect(() => {
     const node = ref.current;
     const previous = document.activeElement as HTMLElement | null;
@@ -170,7 +174,7 @@ export function Dialog({
     function onKey(event: KeyboardEvent) {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -191,7 +195,7 @@ export function Dialog({
       document.removeEventListener("keydown", onKey);
       previous?.focus();
     };
-  }, [onClose]);
+  }, []);
   return (
     <div className="scrim" onMouseDown={onClose}>
       <div
