@@ -39,6 +39,9 @@ const KNOWN_KEYS: Record<string, string[]> = {
   restart: ["action"],
   "stack-create": ["project", "compose"],
   "stack-update": ["project", "compose"],
+  "stack-start": ["action", "repull"],
+  "stack-stop": ["action", "repull"],
+  "stack-restart": ["action", "repull"],
 };
 
 function bag(payload: unknown): Bag {
@@ -313,6 +316,13 @@ export function effectiveFields(action: string, payload: unknown): ProposalField
     case "restart":
       return [
         { label: "Configuration", value: "Unchanged; this only changes the container's state" },
+        ...unknown,
+      ];
+    case "stack-start":
+    case "stack-stop":
+    case "stack-restart":
+      return [
+        { label: "Configuration", value: "Unchanged; this only changes the stack's state" },
         ...unknown,
       ];
     default:

@@ -43,6 +43,7 @@ pub const PROPOSAL_KEEP: usize = 200;
 
 const CREDENTIAL_FILE: &str = "agent_credential.json";
 const POLICY_FILE: &str = "ai_policy.json";
+const STACK_POLICY_FILE: &str = "ai_stack_policy.json";
 const PROPOSAL_FILE: &str = "ai_proposals.json";
 
 const CREDENTIAL_MSG: &str = "The agent credential record could not be saved.";
@@ -797,6 +798,101 @@ pub fn copy_policy(
             updated_by: "pisces".to_string(),
         },
     )
+}
+
+// --- Stack policy ---------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackPolicyEntry {
+    pub endpoint_id: String,
+    pub project: String,
+    pub state: State,
+    pub updated_at: u64,
+    pub updated_by: String,
+}
+
+#[derive(Default)]
+pub struct StackPolicyFile {
+    pub entries: Vec<StackPolicyEntry>,
+    pub readable: bool,
+}
+
+fn stack_policy_path(dir: &Path) -> PathBuf {
+    dir.join(STACK_POLICY_FILE)
+}
+
+/// A missing stack policy file is an empty policy (every stack Locked). An
+/// unreadable one is reported as unreadable and still grants nothing.
+pub fn load_stack_policy(dir: &Path) -> StackPolicyFile {
+    let path = stack_policy_path(dir);
+    if !path.exists() {
+        return StackPolicyFile {
+            entries: Vec::new(),
+            readable: true,
+        };
+    }
+    match fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<StackPolicyEntry>>(&text).ok())
+    {
+        Some(entries) => StackPolicyFile {
+            entries,
+            readable: true,
+        },
+        None => StackPolicyFile {
+            entries: Vec::new(),
+            readable: false,
+        },
+    }
+}
+
+fn save_stack_policy(dir: &Path, entries: &[StackPolicyEntry]) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(entries).map_err(|_| POLICY_MSG.to_string())?;
+    write_atomic(&stack_policy_path(dir), &text, POLICY_MSG)
+}
+
+pub fn remember_stack_policy(dir: &Path, entry: StackPolicyEntry) -> Result<(), String> {
+    let mut file = load_stack_policy(dir);
+    file.entries
+        .retain(|item| !(item.endpoint_id == entry.endpoint_id && item.project == entry.project));
+    file.entries.push(entry);
+    save_stack_policy(dir, &file.entries)
+}
+
+/// A Compose project name is the stack identity. No entry means Locked;
+/// duplicate rows left behind resolve newest-first, with the more restrictive
+/// state winning a tie, so the lookup never fails open.
+pub fn stack_policy_state(file: &StackPolicyFile, endpoint_id: &str, project: &str) -> State {
+    let mut chosen: Option<&StackPolicyEntry> = None;
+    for entry in file
+        .entries
+        .iter()
+        .filter(|entry| entry.endpoint_id == endpoint_id && entry.project == project)
+    {
+        chosen = Some(match chosen {
+            None => entry,
+            Some(current) if entry.updated_at > current.updated_at => entry,
+            Some(current)
+                if entry.updated_at == current.updated_at
+                    && restriction(entry.state) < restriction(current.state) =>
+            {
+                entry
+            }
+            Some(current) => current,
+        });
+    }
+    chosen.map(|entry| entry.state).unwrap_or(State::Locked)
+}
+
+pub fn forget_stack_policy(dir: &Path, endpoint_id: &str, project: &str) {
+    let mut file = load_stack_policy(dir);
+    let before = file.entries.len();
+    file.entries
+        .retain(|entry| !(entry.endpoint_id == endpoint_id && entry.project == project));
+    if file.entries.len() != before {
+        let _ = save_stack_policy(dir, &file.entries);
+    }
 }
 
 // --- Live shape and forced lock ----------------------------------------
@@ -1664,6 +1760,9 @@ pub fn agent_route(method: &str, path: &str) -> RouteAccess {
         ("PUT", ["endpoints", _, "containers", _, "settings"]) => RouteAccess::Mutate,
         ("POST", ["endpoints", _, "stacks"]) => RouteAccess::Mutate,
         ("PUT", ["endpoints", _, "stacks", _]) => RouteAccess::Mutate,
+        ("POST", ["endpoints", _, "stacks", _, "start"]) => RouteAccess::Mutate,
+        ("POST", ["endpoints", _, "stacks", _, "stop"]) => RouteAccess::Mutate,
+        ("POST", ["endpoints", _, "stacks", _, "restart"]) => RouteAccess::Mutate,
         _ => RouteAccess::Deny,
     }
 }
@@ -2156,6 +2255,57 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn stack_entry(project: &str, state: State, updated_at: u64) -> StackPolicyEntry {
+        StackPolicyEntry {
+            endpoint_id: "e1".into(),
+            project: project.into(),
+            state,
+            updated_at,
+            updated_by: "operator".into(),
+        }
+    }
+
+    #[test]
+    fn stack_policy_defaults_to_locked_and_scopes_by_endpoint_and_project() {
+        let dir = test_dir();
+        let file = load_stack_policy(&dir);
+        assert!(file.readable);
+        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Locked);
+        fs::write(stack_policy_path(&dir), "{oops").unwrap();
+        let file = load_stack_policy(&dir);
+        assert!(!file.readable);
+        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Locked);
+        remember_stack_policy(&dir, stack_entry("web", State::Operate, 10)).unwrap();
+        remember_stack_policy(&dir, stack_entry("web", State::Read, 20)).unwrap();
+        let file = load_stack_policy(&dir);
+        assert_eq!(file.entries.len(), 1);
+        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Read);
+        assert_eq!(stack_policy_state(&file, "e2", "web"), State::Locked);
+        assert_eq!(stack_policy_state(&file, "e1", "other"), State::Locked);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_stack_policy_duplicates_resolve_fail_closed() {
+        let dir = test_dir();
+        let legacy = vec![
+            stack_entry("web", State::Operate, 20),
+            stack_entry("web", State::Locked, 20),
+        ];
+        fs::write(
+            stack_policy_path(&dir),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let file = load_stack_policy(&dir);
+        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Locked);
+        remember_stack_policy(&dir, stack_entry("web", State::Read, 30)).unwrap();
+        forget_stack_policy(&dir, "e1", "web");
+        let file = load_stack_policy(&dir);
+        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Locked);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn forced_lock_sees_every_dangerous_shape() {
         let dir = test_dir();
@@ -2571,6 +2721,22 @@ mod tests {
             ),
             ("POST", "/api/endpoints/e1/stacks", RouteAccess::Mutate),
             ("PUT", "/api/endpoints/e1/stacks/web", RouteAccess::Mutate),
+            (
+                "POST",
+                "/api/endpoints/e1/stacks/web/start",
+                RouteAccess::Mutate,
+            ),
+            (
+                "POST",
+                "/api/endpoints/e1/stacks/web/stop",
+                RouteAccess::Mutate,
+            ),
+            (
+                "POST",
+                "/api/endpoints/e1/stacks/web/restart",
+                RouteAccess::Mutate,
+            ),
+            ("DELETE", "/api/endpoints/e1/stacks/web", RouteAccess::Deny),
             (
                 "GET",
                 "/api/endpoints/e1/containers/c1/console",

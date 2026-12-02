@@ -6,36 +6,29 @@ import { ApiError, api } from "../lib/api";
 import { clock } from "../lib/format";
 import type { AiAccess, AiAccessLabel, AiAccessState } from "../lib/types";
 
-const OPTIONS: { value: AiAccessState; label: string; tone: string; help: string }[] = [
-  {
-    value: "locked",
-    label: "Locked",
-    tone: "",
-    help: "Default. The agent sees one list row — name, state, image, ports. No logs, no details, no actions.",
-  },
-  {
-    value: "read",
-    label: "Read",
-    tone: "ok",
-    help: "The agent can read logs and non-secret details. Environment values, label values, mount paths, and the console stay hidden, and it cannot change anything.",
-  },
-  {
-    value: "operate",
-    label: "Operate",
-    tone: "warn",
-    help: "Everything in Read, plus start, stop, restart, settings, duplicate, recreate, and stack apply as proposals you confirm. The agent never calls Docker itself.",
-  },
-];
+type AccessCopy = {
+  locked: string;
+  read: string;
+  operate: string;
+  forced: string;
+};
 
-export function ContainerAiAccess({
-  endpointId,
-  containerId,
-  containerName,
+function AiAccessControl({
+  path,
+  noun,
+  targetName,
+  copy,
 }: {
-  endpointId: string;
-  containerId: string;
-  containerName: string;
+  path: string;
+  noun: "container" | "stack";
+  targetName: string;
+  copy: AccessCopy;
 }) {
+  const OPTIONS: { value: AiAccessState; label: string; tone: string; help: string }[] = [
+    { value: "locked", label: "Locked", tone: "", help: copy.locked },
+    { value: "read", label: "Read", tone: "ok", help: copy.read },
+    { value: "operate", label: "Operate", tone: "warn", help: copy.operate },
+  ];
   const [value, setValue] = useState<AiAccess | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [message, setMessage] = useState("");
@@ -48,7 +41,7 @@ export function ContainerAiAccess({
   async function load() {
     setStatus("loading");
     try {
-      const body = await api<AiAccess>(`/api/ai-access/${endpointId}/${encodeURIComponent(containerId)}`);
+      const body = await api<AiAccess>(path);
       setValue(body);
       setStatus("ready");
     } catch (err) {
@@ -59,16 +52,16 @@ export function ContainerAiAccess({
 
   useEffect(() => {
     void load();
-    // The container id is the key; the endpoint never changes under one detail page.
+    // The API path is the key; the target never changes under one detail page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [endpointId, containerId]);
+  }, [path]);
 
   async function save(next: AiAccessState) {
     if (!value || saving || value.forcedLocked || next === value.state) return;
     setSaving(next);
     setFailure("");
     try {
-      await api(`/api/ai-access/${endpointId}/${encodeURIComponent(containerId)}`, {
+      await api(path, {
         method: "PUT",
         body: { state: next },
       });
@@ -76,7 +69,7 @@ export function ContainerAiAccess({
       setSaved(new Date());
     } catch (err) {
       const text = err instanceof ApiError ? err.message : "The API did not answer within 10 seconds.";
-      setFailure(`${next[0].toUpperCase()}${next.slice(1)} was not saved. ${text} This container is still ${value.state}, and the agent's access did not change.`);
+      setFailure(`${next[0].toUpperCase()}${next.slice(1)} was not saved. ${text} This ${noun} is still ${value.state}, and the agent's access did not change.`);
     } finally {
       setSaving(null);
     }
@@ -130,8 +123,8 @@ export function ContainerAiAccess({
         <h2>AI access</h2>
         <div className="widget-pad">
           <div className="alert bad" role="alert">
-            <strong>The agent policy for this container could not be read.</strong>
-            <p>{message} The agent sees nothing for this container until Pisces can read the policy.</p>
+            <strong>The agent policy for this {noun} could not be read.</strong>
+            <p>{message} The agent sees nothing for this {noun} until Pisces can read the policy.</p>
           </div>
           <button className="btn" type="button" onClick={() => void load()}>Try again</button>
         </div>
@@ -149,14 +142,10 @@ export function ContainerAiAccess({
           <div className="alert" role="alert">
             <strong>Locked for the agent — {value.reason}.</strong>
             {value.mount ? <p>Matched mount: <code>{value.mount}</code>.</p> : null}
-            <p>
-              A container that mounts the Docker socket, the Docker named pipe, host /, or the Pisces
-              data directory can take over this machine, so Read and Operate are not offered. You can
-              still manage it here in the browser.
-            </p>
+            <p>{copy.forced} You can still manage it here in the browser.</p>
           </div>
         ) : null}
-        <div className="bulk ai-seg" role="radiogroup" aria-label={`AI access for ${containerName}`} onKeyDown={onKeyDown}>
+        <div className="bulk ai-seg" role="radiogroup" aria-label={`AI access for ${targetName}`} onKeyDown={onKeyDown}>
           {OPTIONS.map((option, index) => {
             const forced = value.forcedLocked && option.value !== "locked";
             const checked = value.state === option.value;
@@ -170,7 +159,7 @@ export function ContainerAiAccess({
                 aria-checked={checked}
                 aria-disabled={forced || value.forcedLocked || undefined}
                 tabIndex={checked ? 0 : -1}
-                title={forced ? `Not available: this container mounts ${value.mount ?? value.reason}` : undefined}
+                title={forced ? `Not available: ${value.reason}` : undefined}
                 disabled={forced || value.forcedLocked || Boolean(saving)}
                 onClick={() => void save(option.value)}
               >
@@ -182,12 +171,12 @@ export function ContainerAiAccess({
         </div>
         <p className="ai-help">{current.help}</p>
         <p className="ai-help">
-          This policy is the container ceiling. The agent token presenting the request must carry
-          at least the same capability, so a Read token cannot use an Operate container grant.
+          This policy is the {noun} ceiling. The agent token presenting the request must carry
+          at least the same capability, so a Read token cannot use an Operate {noun} grant.
         </p>
         <p className="ai-help">Your browser session is unrestricted in every state.</p>
         {value.forcedLocked ? (
-          <p className="ai-help">Set by Pisces. Not editable while that mount exists.</p>
+          <p className="ai-help">Set by Pisces. Not editable while that risk exists.</p>
         ) : (
           <p className="ai-status" role="status">
             {saving ? "Saving…" : saved ? `Saved ${clock(saved)}.` : ""}
@@ -206,6 +195,52 @@ export function ContainerAiAccess({
         ) : null}
       </div>
     </section>
+  );
+}
+
+export function ContainerAiAccess({
+  endpointId,
+  containerId,
+  containerName,
+}: {
+  endpointId: string;
+  containerId: string;
+  containerName: string;
+}) {
+  return (
+    <AiAccessControl
+      path={`/api/ai-access/${endpointId}/${encodeURIComponent(containerId)}`}
+      noun="container"
+      targetName={containerName}
+      copy={{
+        locked: "Default. The agent sees one list row — name, state, image, ports. No logs, no details, no actions.",
+        read: "The agent can read logs and non-secret details. Environment values, label values, mount paths, and the console stay hidden, and it cannot change anything.",
+        operate: "Everything in Read, plus start, stop, restart, settings, duplicate, recreate, and stack apply as proposals you confirm. The agent never calls Docker itself.",
+        forced: "A container that mounts the Docker socket, the Docker named pipe, host /, or the Pisces data directory can take over this machine, so Read and Operate are not offered.",
+      }}
+    />
+  );
+}
+
+export function StackAiAccess({
+  endpointId,
+  project,
+}: {
+  endpointId: string;
+  project: string;
+}) {
+  return (
+    <AiAccessControl
+      path={`/api/ai-access/stacks/${endpointId}/${encodeURIComponent(project)}`}
+      noun="stack"
+      targetName={project}
+      copy={{
+        locked: "Default. The agent cannot see this stack or any of its content, and it cannot act on it.",
+        read: "The agent can inspect non-secret stack details. Environment values, label values, mount paths, and stack.env values stay hidden, and it cannot change anything.",
+        operate: "Everything in Read, plus start, stop, restart, and stack apply as proposals you confirm. The agent cannot delete the stack.",
+        forced: "A stack with a service that mounts the Docker socket, the Docker named pipe, host /, or the Pisces data directory can take over this machine, so Read and Operate are not offered.",
+      }}
+    />
   );
 }
 

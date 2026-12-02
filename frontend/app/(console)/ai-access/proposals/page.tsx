@@ -188,6 +188,9 @@ function actionLabel(action: string): string {
     case "recreate": return "Recreate";
     case "stack-create": return "Compose up";
     case "stack-update": return "Compose up";
+    case "stack-start": return "Start stack";
+    case "stack-stop": return "Stop stack";
+    case "stack-restart": return "Restart stack";
     default: return action;
   }
 }

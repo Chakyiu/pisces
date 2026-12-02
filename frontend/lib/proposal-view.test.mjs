@@ -187,8 +187,15 @@ test("an unknown payload key is listed rather than silently dropped", () => {
   assert.ok(!text.includes("\"true\""), "an unknown field's value leaked");
 });
 
-test("stack actions leave the payload to the compose diff", () => {
+test("stack apply actions leave the payload to the compose diff", () => {
   assert.deepEqual(effectiveFields("stack-update", { project: "shop", compose: "services: {}" }), []);
+});
+
+test("stack state actions state that the configuration is unchanged", () => {
+  for (const action of ["stack-start", "stack-stop", "stack-restart"]) {
+    assert.match(value(action, { action, repull: false }, "Configuration"), /Unchanged/);
+    assert.deepEqual(effectiveFields(action, { action, repull: false }).filter((field) => field.label === "action"), []);
+  }
 });
 
 test("an unrecognised action still renders a warning row", () => {

@@ -14,6 +14,7 @@ import { ComposeEditor } from "../compose-editor";
 import { StackEnvEditor, stackEnvPayload } from "../stack-env-editor";
 import type { EnvValue } from "../../../../../../lib/types";
 import { ImagePullConfirmDialog } from "../../../../../../components/image-pull-confirm-dialog";
+import { StackAiAccess } from "../../../../../../components/container-ai-access";
 import { unifiedDiff } from "../../../../../../lib/diff";
 import { changedEnvKeys, listedNames } from "../../../../../../lib/ux";
 
@@ -369,6 +370,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
               <div className="stack-fact"><span>Compose file</span><strong>{detail.hasFile ? "Stored" : "Not stored"}</strong></div>
             </div>
           </section>
+          <StackAiAccess endpointId={id} project={detail.project} />
           <section className="widget">
             <div className="widget-head">
               <div className="widget-title"><Icon name="containers" /> Containers</div>
