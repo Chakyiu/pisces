@@ -425,16 +425,42 @@ function CredentialScreen() {
 
 type OpenRow = AiAccessItem & { endpointId: string; endpointName: string };
 
+function copyWithSelection(text: string): boolean {
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.readOnly = true;
+  area.style.position = "fixed";
+  area.style.top = "0";
+  area.style.left = "0";
+  area.style.width = "1px";
+  area.style.height = "1px";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.focus();
+  area.select();
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    area.remove();
+  }
+}
+
 function IssuedDialog({ issued, onDone }: { issued: IssuedCredential; onDone: () => void }) {
   const [saved, setSaved] = useState(false);
   const [copied, setCopied] = useState(false);
 
   async function copy() {
+    if (!navigator.clipboard) {
+      setCopied(copyWithSelection(issued.secret));
+      return;
+    }
     try {
       await navigator.clipboard.writeText(issued.secret);
       setCopied(true);
     } catch {
-      setCopied(false);
+      setCopied(copyWithSelection(issued.secret));
     }
   }
 
