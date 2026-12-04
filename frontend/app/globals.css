@@ -604,6 +604,7 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
 .badge.muted { color: var(--text-muted); }
 
 .env-card {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -618,6 +619,15 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
   flex: 1;
   min-width: 0;
   min-height: 44px;
+}
+.env-card a::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.env-card > .btn {
+  position: relative;
+  z-index: 1;
 }
 .env-card a:hover .env-card-name { text-decoration: underline; }
 .platform-tile {
