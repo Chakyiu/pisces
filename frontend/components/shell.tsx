@@ -67,7 +67,15 @@ export function Shell({ children }: { children: ReactNode }) {
   const restoreFocus = useRef(false);
 
   const id = pathname.match(/^\/e\/([^/]+)/)?.[1];
-  const current = endpoints.find((endpoint) => endpoint.id === id);
+  const [lastEndpointId, setLastEndpointId] = useState<string | undefined>();
+  const onAiAccess = pathname.startsWith("/ai-access");
+  const currentId = id ?? (onAiAccess ? lastEndpointId : undefined);
+  const current = endpoints.find((endpoint) => endpoint.id === currentId);
+
+  useEffect(() => {
+    if (id) setLastEndpointId(id);
+    else if (!onAiAccess) setLastEndpointId(undefined);
+  }, [id, onAiAccess]);
 
   async function refresh() {
     try {
