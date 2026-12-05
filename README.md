@@ -14,21 +14,12 @@ engine already knows about). Kubernetes is not delivered yet — the Kubernetes 
 routes render a "not in this build" placeholder, and the only Kubernetes thing that
 works is saving a context.
 
-## Screens
+## Screen
 
-Screens from the approved UI/UX layout.
+A current screencap of the running Docker console.
 
-![Sign in](docs/images/screenshots/01-login.png)
-*Sign in — one operator account, configured on the container, no sign-up.*
-
-![Home with no endpoint](docs/images/screenshots/03-home-empty.png)
-*Home with no endpoint yet — add this machine's Docker engine, or save a Kubernetes context.*
-
-![Containers](docs/images/screenshots/06-containers.png)
-*Containers — state, image, created, and ports, with start/stop/restart/remove.*
-
-![Container detail](docs/images/screenshots/07-container-detail.png)
-*Container detail — actions, status, and the inspect fields.*
+![Pisces dashboard](docs/images/screenshots/current-dashboard.png)
+*Dashboard — Docker engine summary and recent containers.*
 
 The mark in the README is the app icon: `frontend/app/icon.svg` is the source, and the same
 art is wired as the favicon, the Apple touch icon, and the 192/512 icons in the web app
