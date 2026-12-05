@@ -1,16 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { MUTATION_EVENT, api } from "../lib/api";
 import { openLabel, relativeTime } from "../lib/notifications";
 import type { AppNotification, NoticeClearReason } from "../lib/types";
 import { Icon } from "./bits";
 
+const CARD_LIFETIME_MS = 10_000;
+
 export function NotificationStack() {
   const router = useRouter();
   const [items, setItems] = useState<AppNotification[]>([]);
-  const [paused, setPaused] = useState(false);
 
   const clearNotice = useCallback((id: string, reason: NoticeClearReason) => {
     setItems((current) => current.filter((item) => item.id !== id));
@@ -30,7 +31,7 @@ export function NotificationStack() {
         let next = body.items;
         if (firstLoad) {
           firstLoad = false;
-          const stale = next.filter((item) => autoExpires(item) && Date.now() - item.lastOccurredAt * 1000 >= 5000);
+          const stale = next.filter((item) => Date.now() - item.lastOccurredAt * 1000 >= CARD_LIFETIME_MS);
           if (stale.length) {
             const staleIds = new Set(stale.map((item) => item.id));
             next = next.filter((item) => !staleIds.has(item.id));
@@ -72,16 +73,10 @@ export function NotificationStack() {
       className="notification-stack"
       role="region"
       aria-label="Notifications"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setPaused(false);
-      }}
     >
       <div className="sr-only" aria-live="polite">{polite ? `${polite.title}. ${polite.body}` : null}</div>
       {visible.map((item) => (
-        <NoticeCard key={`${item.id}:${item.lastOccurredAt}`} item={item} paused={paused} onClear={clearNotice} onOpen={() => openNotice(item)} />
+        <NoticeCard key={`${item.id}:${item.lastOccurredAt}`} item={item} onClear={clearNotice} onOpen={() => openNotice(item)} />
       ))}
       {extra > 0 ? (
         <button className="more-notices" type="button" onClick={() => router.push("/notifications")}>
@@ -95,35 +90,18 @@ export function NotificationStack() {
 
 function NoticeCard({
   item,
-  paused,
   onClear,
   onOpen,
 }: {
   item: AppNotification;
-  paused: boolean;
   onClear: (id: string, reason: NoticeClearReason) => void;
   onOpen: () => void;
 }) {
-  const automatic = autoExpires(item);
-  const remaining = useRef(5000);
-  const started = useRef<number | null>(null);
-
   useEffect(() => {
-    remaining.current = Math.max(0, 5000 - (Date.now() - item.lastOccurredAt * 1000));
-  }, [item.lastOccurredAt]);
-
-  useEffect(() => {
-    if (!automatic || paused) return;
-    started.current = Date.now();
-    const timer = setTimeout(() => onClear(item.id, "expired"), remaining.current);
-    return () => {
-      clearTimeout(timer);
-      if (started.current != null) {
-        remaining.current = Math.max(0, remaining.current - (Date.now() - started.current));
-        started.current = null;
-      }
-    };
-  }, [automatic, item.id, onClear, paused]);
+    const remaining = Math.max(0, CARD_LIFETIME_MS - (Date.now() - item.lastOccurredAt * 1000));
+    const timer = setTimeout(() => onClear(item.id, "expired"), remaining);
+    return () => clearTimeout(timer);
+  }, [item.id, item.lastOccurredAt, onClear]);
 
   const tone = item.severity === "success" ? "ok" : item.severity === "warning" ? "warn" : item.severity === "error" ? "bad" : "info";
   return (
@@ -157,10 +135,6 @@ function NoticeCard({
       </div>
     </article>
   );
-}
-
-function autoExpires(item: AppNotification): boolean {
-  return item.severity === "success" || item.severity === "info" || (item.severity === "warning" && item.type === "action_result");
 }
 
 function NoticeBody({ item }: { item: AppNotification }) {
