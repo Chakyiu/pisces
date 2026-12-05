@@ -16,6 +16,7 @@ export function Icon({ name }: { name: string }) {
     pods: <circle cx="8" cy="8" r="4.5" />,
     services: <path d="M8 2.5v11M3 5.5h10M3 10.5h10" />,
     home: <><path d="M2.5 7.5 8 3l5.5 4.5" /><path d="M4.5 7v6h7V7" /></>,
+    bell: <><path d="M8 2.5a3.5 3.5 0 0 0-3.5 3.5v2.2L3.2 10.8c-.3.4 0 1 .5 1h8.6c.5 0 .8-.6.5-1l-1.3-2.6V6A3.5 3.5 0 0 0 8 2.5Z" /><path d="M6.8 13.2a1.3 1.3 0 0 0 2.4 0" /></>,
     slash: <path d="M10.5 3 5.5 13" />,
     docker: <><path d="M2.5 6 8 3.5 13.5 6 8 8.5 2.5 6Z" /><path d="M2.5 8.5 8 11l5.5-2.5" /><path d="M2.5 11 8 13.5 13.5 11" /></>,
     kubernetes: <path d="M8 2.2 13.2 5.2v5.6L8 13.8 2.8 10.8V5.2L8 2.2Z" />,

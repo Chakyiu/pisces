@@ -181,6 +181,7 @@
   --rail-w: 64px;         /* collapsed sidebar                              */
   --sidebar-w: 248px;     /* expanded sidebar (was 300 — 52px back to data) */
   --content-max: 1440px;
+  --notice-card-w: 380px;
 
   /* Motion */
   --dur-fast: 120ms;
@@ -193,6 +194,7 @@
   --z-sidebar: 6;
   --z-popover: 20;
   --z-modal: 40;
+  --z-notification: 50;
 }
 
 /* --- 4. Base -------------------------------------------------------------- */

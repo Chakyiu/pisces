@@ -23,6 +23,7 @@ use crate::auth::{self, AuthConfig};
 use crate::docker;
 use crate::error::ApiError;
 use crate::k8s;
+use crate::notifications;
 use crate::page::{self, ListPage};
 use crate::stacks;
 use crate::store::{self, Endpoint, Store};
@@ -105,6 +106,39 @@ struct ListQuery {
     limit: Option<String>,
     cursor: Option<String>,
     tail: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NotificationQuery {
+    q: Option<String>,
+    severity: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    limit: Option<String>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClearNotificationBody {
+    reason: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationSummary {
+    failures: usize,
+    warnings: usize,
+    action_results: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationPage {
+    items: Vec<notifications::Notification>,
+    total: usize,
+    unfiltered_total: usize,
+    next_cursor: Option<String>,
+    summary: NotificationSummary,
 }
 
 #[derive(Deserialize)]
@@ -470,6 +504,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/ai-access/{id}", get(list_ai_access))
         .route("/api/audit-log", get(list_audit_log))
+        .route("/api/notifications", get(list_notifications))
+        .route("/api/notifications/active", get(active_notifications))
+        .route("/api/notifications/{id}/clear", post(clear_notification))
         .route("/api/proposals", get(list_proposals))
         .route("/api/proposals/{id}/confirm", post(confirm_proposal))
         .route("/api/proposals/{id}/reject", post(reject_proposal))
@@ -527,10 +564,26 @@ fn audit_request(
         actor,
         actor_kind,
         request.action,
-        target,
+        target.clone(),
         outcome,
     ) {
         eprintln!("audit log: {message}");
+    }
+    let endpoints: Vec<(String, String)> = lock(state)
+        .list()
+        .into_iter()
+        .map(|endpoint| (endpoint.id, endpoint.name))
+        .collect();
+    if let Some(notice) = notifications::action_notice(
+        request.action,
+        &target,
+        outcome,
+        path,
+        &endpoints,
+    ) {
+        if let Err(message) = notifications::record(&state.data_dir, notice, access::now()) {
+            eprintln!("notifications: {message}");
+        }
     }
 }
 
@@ -1319,6 +1372,111 @@ async fn list_audit_log(
         next_cursor: page.next_cursor,
         actions: audit::ACTIONS.to_vec(),
     }))
+}
+
+async fn list_notifications(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<NotificationQuery>,
+) -> Result<Json<NotificationPage>, ApiError> {
+    browser_only(&principal)?;
+    let severity = match query.severity.as_deref().unwrap_or("all") {
+        "" | "all" => None,
+        "success" => Some(notifications::Severity::Success),
+        "info" => Some(notifications::Severity::Info),
+        "warning" => Some(notifications::Severity::Warning),
+        "error" => Some(notifications::Severity::Error),
+        _ => return Err(ApiError::validation("Severity must be success, info, warning, or error.")),
+    };
+    let kind = match query.kind.as_deref().unwrap_or("all") {
+        "" | "all" => None,
+        "action_result" => Some(notifications::NoticeType::ActionResult),
+        "docker_state" => Some(notifications::NoticeType::DockerState),
+        _ => return Err(ApiError::validation("Type must be action_result or docker_state.")),
+    };
+    let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let all = notifications::list(&state.data_dir, access::now()).map_err(ApiError::unavailable)?;
+    let unfiltered_total = all.len();
+    let summary = NotificationSummary {
+        failures: all.iter().filter(|item| item.severity == notifications::Severity::Error).count(),
+        warnings: all.iter().filter(|item| item.severity == notifications::Severity::Warning).count(),
+        action_results: all
+            .iter()
+            .filter(|item| item.kind == notifications::NoticeType::ActionResult)
+            .count(),
+    };
+    let filtered: Vec<notifications::Notification> = all
+        .into_iter()
+        .filter(|item| {
+            if severity.is_some_and(|severity| item.severity != severity) {
+                return false;
+            }
+            if kind.is_some_and(|kind| item.kind != kind) {
+                return false;
+            }
+            if !q.is_empty() {
+                let haystack = format!(
+                    "{} {} {} {}",
+                    item.title, item.body, item.endpoint_name, item.resource_name
+                )
+                .to_ascii_lowercase();
+                if !haystack.contains(&q) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    let list_query = ListQuery {
+        q: None,
+        state: None,
+        limit: query.limit,
+        cursor: query.cursor,
+        tail: None,
+    };
+    let page = page_of(filtered, &list_query)?;
+    Ok(Json(NotificationPage {
+        items: page.items,
+        total: page.total,
+        unfiltered_total,
+        next_cursor: page.next_cursor,
+        summary,
+    }))
+}
+
+async fn active_notifications(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Items<notifications::Notification>>, ApiError> {
+    browser_only(&principal)?;
+    let items = notifications::list(&state.data_dir, access::now())
+        .map_err(ApiError::unavailable)?
+        .into_iter()
+        .filter(|item| item.cleared_at.is_none())
+        .collect();
+    Ok(Json(Items { items }))
+}
+
+async fn clear_notification(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<ClearNotificationBody>, JsonRejection>,
+) -> Result<Json<notifications::Notification>, ApiError> {
+    browser_only(&principal)?;
+    same_origin_guard(&headers)?;
+    let body = take_json(body)?;
+    let reason = match body.reason.trim() {
+        "manual" => notifications::ClearReason::Manual,
+        "expired" => notifications::ClearReason::Expired,
+        "opened" => notifications::ClearReason::Opened,
+        _ => return Err(ApiError::validation("Reason must be manual, expired, or opened.")),
+    };
+    let item = notifications::clear(&state.data_dir, &id, reason, access::now())
+        .map_err(ApiError::unavailable)?
+        .ok_or_else(|| ApiError::not_found("That notification was not found."))?;
+    Ok(Json(item))
 }
 
 fn audit_time_bound(value: Option<&str>, label: &str) -> Result<Option<u64>, ApiError> {

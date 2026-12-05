@@ -8,6 +8,7 @@ import type { Endpoint, Overview, Page } from "../lib/types";
 import { dockerSectionHref, safeNextPath, withEndpointCrumbs } from "../lib/ux";
 import { useSession } from "./session";
 import { Gate, Icon, IconButton } from "./bits";
+import { NotificationStack } from "./notification-stack";
 
 export type Crumb = { label: string; href?: string; mono?: boolean; translate?: "no" };
 
@@ -348,6 +349,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <Link href="/home" className="brand">{expanded ? "Pisces" : "P"}</Link>
           <nav className="nav" aria-label="Primary">
             <NavLink href="/home" icon="home" label="Home" active={pathname === "/home"} collapsed={collapsed} />
+            <NavLink href="/notifications" icon="bell" label="Notifications" active={pathname === "/notifications"} collapsed={collapsed} />
             <EnvSwitcher
               current={current}
               collapsed={collapsed}
@@ -454,6 +456,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </header>
           <div className="content">{children}</div>
         </div>
+        <NotificationStack />
       </div>
     </ConsoleCtx.Provider>
   );
