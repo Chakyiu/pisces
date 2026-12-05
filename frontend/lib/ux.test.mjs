@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { changedEnvKeys, dockerSectionHref, listedNames, safeNextPath } from "./ux.ts";
+import { changedEnvKeys, dockerSectionHref, keepsEnvironmentSelection, listedNames, safeNextPath } from "./ux.ts";
 
 test("safeNextPath keeps relative console paths", () => {
   assert.equal(safeNextPath("/e/abc/containers?tab=logs#container-logs"), "/e/abc/containers?tab=logs#container-logs");
@@ -25,6 +25,13 @@ test("dockerSectionHref keeps the section and drops the resource id", () => {
   assert.equal(dockerSectionHref("/e/a", "a", "b", "docker", "docker"), "/e/b");
   assert.equal(dockerSectionHref("/e/a/workloads", "a", "b", "docker", "kubernetes"), "/e/b");
   assert.equal(dockerSectionHref("/e/a/containers", "a", "k", "kubernetes", "docker"), "/e/k");
+});
+
+test("keepsEnvironmentSelection keeps the shell environment on account-wide pages", () => {
+  assert.equal(keepsEnvironmentSelection("/notifications"), true);
+  assert.equal(keepsEnvironmentSelection("/ai-access"), true);
+  assert.equal(keepsEnvironmentSelection("/audit-log"), true);
+  assert.equal(keepsEnvironmentSelection("/home"), false);
 });
 
 test("listedNames stops after five names", () => {

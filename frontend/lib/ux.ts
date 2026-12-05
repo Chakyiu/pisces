@@ -41,6 +41,13 @@ export function dockerSectionHref(
   return section ? `${base}${section}` : base;
 }
 
+const ENVIRONMENT_RETAINED_PREFIXES = ["/ai-access", "/audit-log", "/notifications"] as const;
+
+/** Account-wide console routes keep the last selected environment in the shell. */
+export function keepsEnvironmentSelection(pathname: string): boolean {
+  return ENVIRONMENT_RETAINED_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+}
+
 /** Names on a bulk confirm: five, then "and N more". */
 export function listedNames(names: string[], limit = 5): string {
   if (names.length <= limit) return names.join(", ");
