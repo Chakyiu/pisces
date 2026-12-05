@@ -1237,8 +1237,14 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
 .audit-filters .date { width: 142px; }
 .active-filter { color: var(--text-muted); font-size: var(--size-small); white-space: nowrap; }
 .audit-loading { padding: 12px 16px; }
-.audit-table-wrap table { min-width: 860px; }
-.audit-table-wrap .mono { font-variant-numeric: tabular-nums; }
+.audit-table-wrap table { min-width: 720px; table-layout: fixed; }
+.audit-table-wrap th, .audit-table-wrap td { padding-left: var(--space-2); padding-right: var(--space-2); }
+.audit-table-wrap th:nth-child(1) { width: 180px; }
+.audit-table-wrap th:nth-child(3) { width: 100px; }
+.audit-table-wrap th:nth-child(4) { width: 140px; }
+.audit-table-wrap th:nth-child(6) { width: 108px; }
+.audit-table-wrap td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audit-table-wrap .mono { font-size: var(--size-mono); font-variant-numeric: tabular-nums; }
 .truncate { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .audit-actor { max-width: 180px; }
 .audit-target { max-width: 280px; color: var(--text-secondary); }
