@@ -72,7 +72,7 @@ function AuditLogScreen({ refreshRef }: { refreshRef: { current: () => void } })
     } catch (err) {
       if (request !== requestRef.current) return;
       setCode(err instanceof ApiError ? err.code : "daemon_unreachable");
-      setMessage(err instanceof ApiError ? err.message : "The audit log could not be loaded. Existing audit data was not modified.");
+      setMessage("The audit log could not be loaded. Existing audit data was not modified.");
       setAt(new Date());
       setStatus("error");
     }
@@ -232,7 +232,7 @@ function AuditRow({ item }: { item: AuditEvent }) {
           {human ? "Human" : "AI"}
         </span>
       </td>
-      <td className="mono">{item.action}</td>
+      <td className="mono" title={item.action}>{item.action}</td>
       <td className="mono truncate audit-target" title={item.target}>{item.target}</td>
       <td>
         <span className={`badge ${success ? "ok" : "bad"}`}>
