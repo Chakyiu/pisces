@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { api } from "../lib/api";
 import type { Endpoint, Overview, Page } from "../lib/types";
-import { dockerSectionHref, safeNextPath, withEndpointCrumbs } from "../lib/ux";
+import { dockerSectionHref, keepsEnvironmentSelection, safeNextPath, withEndpointCrumbs } from "../lib/ux";
 import { useSession } from "./session";
 import { Gate, Icon, IconButton } from "./bits";
 import { NotificationStack } from "./notification-stack";
@@ -69,14 +69,14 @@ export function Shell({ children }: { children: ReactNode }) {
 
   const id = pathname.match(/^\/e\/([^/]+)/)?.[1];
   const [lastEndpointId, setLastEndpointId] = useState<string | undefined>();
-  const onAiAccess = pathname.startsWith("/ai-access") || pathname.startsWith("/audit-log");
-  const currentId = id ?? (onAiAccess ? lastEndpointId : undefined);
+  const keepEnvironment = keepsEnvironmentSelection(pathname);
+  const currentId = id ?? (keepEnvironment ? lastEndpointId : undefined);
   const current = endpoints.find((endpoint) => endpoint.id === currentId);
 
   useEffect(() => {
     if (id) setLastEndpointId(id);
-    else if (!onAiAccess) setLastEndpointId(undefined);
-  }, [id, onAiAccess]);
+    else if (!keepEnvironment) setLastEndpointId(undefined);
+  }, [id, keepEnvironment]);
 
   async function refresh() {
     try {
