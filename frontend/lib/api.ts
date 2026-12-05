@@ -2,6 +2,7 @@ const ENGINE_DOWN =
   "The engine did not answer within 10 seconds. Nothing on this page was changed.";
 const API_DOWN =
   "The Pisces API did not answer within 10 seconds. Nothing on this page was changed.";
+export const MUTATION_EVENT = "pisces:mutation-completed";
 
 function fallbackMessage(path: string, failureMessage?: string) {
   if (failureMessage) return failureMessage;
@@ -58,11 +59,12 @@ export async function api<T>(path: string, options: Options = {}): Promise<T> {
   }, timeoutMs);
   const onParentAbort = () => fail(new ApiError("cancelled", "cancelled", false));
   options.signal?.addEventListener("abort", onParentAbort);
+  const method = options.method ?? "GET";
 
   const attempt = (async (): Promise<T> => {
     try {
       const res = await fetch(path, {
-        method: options.method ?? "GET",
+        method,
         credentials: "include",
         cache: "no-store",
         headers: options.body ? { "content-type": "application/json" } : undefined,
@@ -70,6 +72,9 @@ export async function api<T>(path: string, options: Options = {}): Promise<T> {
         signal: ctrl.signal,
       });
       if (finished) throw new ApiError("daemon_unreachable", fallbackMessage(path, options.failureMessage), true);
+      if (res.ok && method !== "GET" && typeof window !== "undefined") {
+        window.dispatchEvent(new Event(MUTATION_EVENT));
+      }
       if (res.status === 204) return undefined as T;
       const text = await res.text();
       if (finished) throw new ApiError("daemon_unreachable", fallbackMessage(path, options.failureMessage), true);

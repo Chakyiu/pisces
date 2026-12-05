@@ -207,3 +207,36 @@ export type AuditPage = Page<AuditEvent> & {
   unfilteredTotal: number;
   actions: string[];
 };
+
+export type NoticeSeverity = "success" | "info" | "warning" | "error";
+export type NoticeType = "action_result" | "docker_state";
+export type NoticeClearReason = "manual" | "expired" | "opened";
+
+export type AppNotification = {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+  severity: NoticeSeverity;
+  type: NoticeType;
+  title: string;
+  body: string;
+  endpointId: string;
+  endpointName: string;
+  resourceType: string;
+  resourceId: string;
+  resourceName: string;
+  href: string;
+  clearedAt: number | null;
+  clearedReason: NoticeClearReason | null;
+  occurrenceCount: number;
+  lastOccurredAt: number;
+};
+
+export type NotificationPage = Page<AppNotification> & {
+  unfilteredTotal: number;
+  summary: {
+    failures: number;
+    warnings: number;
+    actionResults: number;
+  };
+};

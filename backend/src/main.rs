@@ -7,6 +7,7 @@ mod docker;
 mod error;
 mod http;
 mod k8s;
+mod notifications;
 mod page;
 mod stacks;
 mod store;
@@ -47,6 +48,7 @@ async fn main() {
         stack_apply: Arc::new(http::StackApplyLocks::default()),
         data_dir,
     };
+    notifications::spawn_docker_watcher(state.data_dir.clone(), state.store.clone());
     let app = http::router(state);
 
     let addr = std::env::var("PISCES_BIND").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
