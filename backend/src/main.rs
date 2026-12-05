@@ -1,6 +1,7 @@
 //! Pisces backend — authenticated Docker control, Kubernetes context names only.
 
 mod access;
+mod audit;
 mod auth;
 mod docker;
 mod error;

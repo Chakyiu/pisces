@@ -192,3 +192,18 @@ export type Proposal = {
   decidedAt?: number | null;
   message?: string | null;
 };
+
+export type AuditEvent = {
+  id: string;
+  timestamp: number;
+  actor: string;
+  actorKind: "human" | "ai";
+  action: string;
+  target: string;
+  outcome: "success" | "failure";
+};
+
+export type AuditPage = Page<AuditEvent> & {
+  unfilteredTotal: number;
+  actions: string[];
+};
