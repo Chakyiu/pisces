@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 use crate::access::{self, Principal};
+use crate::audit::{self, ActorKind, AuditEvent, Outcome};
 use crate::auth::{self, AuthConfig};
 use crate::docker;
 use crate::error::ApiError;
@@ -104,6 +105,27 @@ struct ListQuery {
     limit: Option<String>,
     cursor: Option<String>,
     tail: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    q: Option<String>,
+    kind: Option<String>,
+    action: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    limit: Option<String>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditPage {
+    items: Vec<AuditEvent>,
+    total: usize,
+    unfiltered_total: usize,
+    next_cursor: Option<String>,
+    actions: Vec<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -447,6 +469,7 @@ pub fn router(state: AppState) -> Router {
             get(get_stack_ai_access).put(put_stack_ai_access),
         )
         .route("/api/ai-access/{id}", get(list_ai_access))
+        .route("/api/audit-log", get(list_audit_log))
         .route("/api/proposals", get(list_proposals))
         .route("/api/proposals/{id}/confirm", post(confirm_proposal))
         .route("/api/proposals/{id}/reject", post(reject_proposal))
@@ -464,6 +487,78 @@ async fn no_store(req: Request, next: Next) -> Response {
         response.headers_mut().insert(header::CACHE_CONTROL, value);
     }
     response
+}
+
+fn audit_request(
+    state: &AppState,
+    principal: &Principal,
+    method: &str,
+    path: &str,
+    status: StatusCode,
+) {
+    let Some(request) = audit::classify(method, path) else {
+        return;
+    };
+    let (actor, actor_kind) = match principal {
+        Principal::Browser { username } => (username.clone(), ActorKind::Human),
+        Principal::Agent { credential_id } => (credential_id.clone(), ActorKind::Ai),
+    };
+    let mut target = request.target;
+    if request.action.starts_with("proposal.") {
+        if let Ok(proposals) = access::load_proposals(&state.data_dir) {
+            if let Some(proposal) = proposals.iter().find(|proposal| proposal.id == target) {
+                target = proposal
+                    .container_name
+                    .clone()
+                    .or_else(|| proposal.project.clone())
+                    .or_else(|| proposal.container_id.clone())
+                    .unwrap_or(target);
+            }
+        }
+    }
+    let outcome = if status.is_client_error() || status.is_server_error() {
+        Outcome::Failure
+    } else {
+        Outcome::Success
+    };
+    if let Err(message) = audit::record(
+        &state.data_dir,
+        access::now(),
+        actor,
+        actor_kind,
+        request.action,
+        target,
+        outcome,
+    ) {
+        eprintln!("audit log: {message}");
+    }
+}
+
+async fn run_audited(
+    state: &AppState,
+    req: Request,
+    next: Next,
+    principal: &Principal,
+    path: &str,
+) -> Response {
+    let method = req.method().as_str().to_string();
+    let response = next.run(req).await;
+    audit_request(state, principal, &method, path, response.status());
+    response
+}
+
+fn audit_login(state: &AppState, actor: &str, outcome: Outcome) {
+    if let Err(message) = audit::record(
+        &state.data_dir,
+        access::now(),
+        actor.to_string(),
+        ActorKind::Human,
+        "auth.login",
+        "session".to_string(),
+        outcome,
+    ) {
+        eprintln!("audit log: {message}");
+    }
 }
 
 async fn require_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
@@ -499,7 +594,17 @@ async fn require_auth(State(state): State<AppState>, mut req: Request, next: Nex
                 if let Some(message) =
                     access::agent_call_block(req.method().as_str(), &path, &record)
                 {
-                    return ApiError::forbidden(message).into_response();
+                    let response = ApiError::forbidden(message).into_response();
+                    audit_request(
+                        &state,
+                        &Principal::Agent {
+                            credential_id: record.id.clone(),
+                        },
+                        req.method().as_str(),
+                        &path,
+                        response.status(),
+                    );
+                    return response;
                 }
                 record.id
             }
@@ -523,9 +628,9 @@ async fn require_auth(State(state): State<AppState>, mut req: Request, next: Nex
                 return ApiError::unauthorized("Those credentials were rejected.").into_response();
             }
         };
-        req.extensions_mut()
-            .insert(Principal::Agent { credential_id });
-        return next.run(req).await;
+        let principal = Principal::Agent { credential_id };
+        req.extensions_mut().insert(principal.clone());
+        return run_audited(&state, req, next, &principal, &path).await;
     }
 
     let Some(token) = cookie else {
@@ -534,8 +639,9 @@ async fn require_auth(State(state): State<AppState>, mut req: Request, next: Nex
     let Some(username) = auth::username_from_token(&state.auth, &token) else {
         return ApiError::unauthorized("Your session ended. Sign in again.").into_response();
     };
-    req.extensions_mut().insert(Principal::Browser { username });
-    next.run(req).await
+    let principal = Principal::Browser { username };
+    req.extensions_mut().insert(principal.clone());
+    run_audited(&state, req, next, &principal, &path).await
 }
 
 fn browser_only(principal: &Principal) -> Result<(), ApiError> {
@@ -1151,6 +1257,80 @@ async fn list_ai_access(
     Ok(Json(Items { items }))
 }
 
+async fn list_audit_log(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<AuditPage>, ApiError> {
+    browser_only(&principal)?;
+    let kind = match query.kind.as_deref().unwrap_or("all") {
+        "" | "all" => None,
+        "human" => Some(ActorKind::Human),
+        "ai" => Some(ActorKind::Ai),
+        _ => return Err(ApiError::validation("Actor kind must be human or ai.")),
+    };
+    let action = query.action.unwrap_or_default();
+    if !action.is_empty() && !audit::ACTIONS.contains(&action.as_str()) {
+        return Err(ApiError::validation("That audit action is not known."));
+    }
+    let from = audit_time_bound(query.from.as_deref(), "From")?;
+    let to = audit_time_bound(query.to.as_deref(), "To")?;
+    if from.zip(to).is_some_and(|(from, to)| from > to) {
+        return Err(ApiError::validation("From must be before To."));
+    }
+    let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let mut items = audit::load_events(&state.data_dir).map_err(ApiError::unavailable)?;
+    let unfiltered_total = items.len();
+    items.retain(|item| {
+        if kind.is_some_and(|kind| item.actor_kind != kind) {
+            return false;
+        }
+        if !action.is_empty() && item.action != action {
+            return false;
+        }
+        if from.is_some_and(|from| item.timestamp < from) {
+            return false;
+        }
+        if to.is_some_and(|to| item.timestamp > to) {
+            return false;
+        }
+        if !q.is_empty() {
+            let haystack =
+                format!("{} {} {}", item.actor, item.action, item.target).to_ascii_lowercase();
+            if !haystack.contains(&q) {
+                return false;
+            }
+        }
+        true
+    });
+    items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+    let list_query = ListQuery {
+        q: None,
+        state: None,
+        limit: query.limit,
+        cursor: query.cursor,
+        tail: None,
+    };
+    let page = page_of(items, &list_query)?;
+    Ok(Json(AuditPage {
+        items: page.items,
+        total: page.total,
+        unfiltered_total,
+        next_cursor: page.next_cursor,
+        actions: audit::ACTIONS.to_vec(),
+    }))
+}
+
+fn audit_time_bound(value: Option<&str>, label: &str) -> Result<Option<u64>, ApiError> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| ApiError::validation(format!("{label} must be a unix timestamp.")))
+}
+
 async fn list_proposals(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -1450,18 +1630,23 @@ async fn login(
     body: Result<Json<LoginBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let body = take_json(body)?;
-    if body.username.trim().is_empty() {
+    let actor = body.username.trim().to_string();
+    if actor.is_empty() {
+        audit_login(&state, "unknown", Outcome::Failure);
         return Err(ApiError::validation("Enter a username."));
     }
     if body.password.is_empty() {
+        audit_login(&state, &actor, Outcome::Failure);
         return Err(ApiError::validation("Enter a password."));
     }
     let password_ok = auth::verify_password(&body.password, &state.auth.password_hash);
-    let username_ok = body.username.trim() == state.auth.username;
+    let username_ok = actor == state.auth.username;
     if !password_ok || !username_ok {
+        audit_login(&state, &actor, Outcome::Failure);
         return Err(ApiError::unauthorized("Those credentials were rejected."));
     }
     let token = auth::issue_token(&state.auth).map_err(ApiError::validation)?;
+    audit_login(&state, &actor, Outcome::Success);
     Ok(session_response(
         state.auth.username.clone(),
         auth::set_cookie(&token),

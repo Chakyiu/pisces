@@ -68,7 +68,7 @@ export function Shell({ children }: { children: ReactNode }) {
 
   const id = pathname.match(/^\/e\/([^/]+)/)?.[1];
   const [lastEndpointId, setLastEndpointId] = useState<string | undefined>();
-  const onAiAccess = pathname.startsWith("/ai-access");
+  const onAiAccess = pathname.startsWith("/ai-access") || pathname.startsWith("/audit-log");
   const currentId = id ?? (onAiAccess ? lastEndpointId : undefined);
   const current = endpoints.find((endpoint) => endpoint.id === currentId);
 
@@ -390,6 +390,13 @@ export function Shell({ children }: { children: ReactNode }) {
               active={pathname.startsWith("/ai-access/proposals")}
               collapsed={collapsed}
               count={pendingProposals > 0 ? pendingProposals : undefined}
+            />
+            <NavLink
+              href="/audit-log"
+              icon="logs"
+              label="Audit Log"
+              active={pathname.startsWith("/audit-log")}
+              collapsed={collapsed}
             />
           </nav>
         </aside>
