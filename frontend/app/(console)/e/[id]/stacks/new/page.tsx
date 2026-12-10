@@ -167,6 +167,7 @@ export default function NewStackPage() {
           }}
           disabled={submitting}
           error={composeError}
+          envKeys={env.map((row) => row.key)}
         />
         <StackEnvEditor value={env} onChange={setEnv} disabled={submitting} />
         <div className="stack-status" role="status" aria-live="polite">

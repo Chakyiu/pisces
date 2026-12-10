@@ -2,18 +2,20 @@
 
 import { useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import { applyComposeTab, composeForEditor } from "../../../../../lib/compose-yaml";
-import { highlightCompose } from "../../../../../lib/compose-highlight";
+import { highlightCompose, missingRequiredEnvVars } from "../../../../../lib/compose-highlight";
 
 export function ComposeEditor({
   value,
   onChange,
   disabled = false,
   error,
+  envKeys = [],
 }: {
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
   error?: string;
+  envKeys?: readonly string[];
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const gutter = useRef<HTMLPreElement>(null);
@@ -25,6 +27,8 @@ export function ComposeEditor({
   const [fileError, setFileError] = useState("");
   const lineCount = Math.max(1, value.split("\n").length);
   const colored = useMemo(() => highlightCompose(value), [value]);
+  const missingEnvByLine = useMemo(() => value.split("\n").map((line) => missingRequiredEnvVars(line, envKeys)), [value, envKeys]);
+  const missingEnv = useMemo(() => [...new Set(missingEnvByLine.flat())], [missingEnvByLine]);
 
   function syncScroll() {
     const field = area.current;
@@ -114,7 +118,7 @@ export function ComposeEditor({
           <div className="compose-highlight" aria-hidden="true">
             <div className="compose-highlight-inner" ref={highlight}>
               {colored.map((tokens, lineIndex) => (
-                <div className="compose-line" key={lineIndex}>
+                <div className={missingEnvByLine[lineIndex]?.length ? "compose-line has-missing-env" : "compose-line"} key={lineIndex}>
                   {tokens.map((token, tokenIndex) => (
                     <span key={tokenIndex} className={token.type === "plain" ? undefined : `tok-${token.type}`}>{token.text}</span>
                   ))}
@@ -141,6 +145,11 @@ export function ComposeEditor({
           />
         </div>
       </div>
+      {missingEnv.length ? (
+        <p className="compose-env-warning" role="status">
+          Missing environment variables: <span className="mono">{missingEnv.join(", ")}</span>. Add them in the section below.
+        </p>
+      ) : null}
       <div className="compose-caption-row">
         <p id="compose-caption" className="help">Tab inserts spaces. Ctrl+F or ⌘F to search</p>
         <span className="help" role="status" aria-live="polite">{copyState || copyError}</span>
