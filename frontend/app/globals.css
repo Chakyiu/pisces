@@ -530,6 +530,8 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
 .compose-area:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .compose-highlight { position: absolute; inset: 0; overflow: hidden; margin: 0; pointer-events: none; color: var(--text); }
 .compose-line { min-height: var(--compose-line); white-space: pre; }
+.compose-line.has-missing-env { background: color-mix(in srgb, var(--warning) 16%, transparent); box-shadow: inset var(--space-1) 0 0 var(--warning); }
+.compose-env-warning { margin: 0; color: var(--warning); }
 .tok-key { color: var(--syn-key); }
 .tok-string { color: var(--syn-string); }
 .tok-number { color: var(--syn-number); }

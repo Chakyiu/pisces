@@ -13,6 +13,20 @@ const NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const KEYWORD = /^(true|false|null|yes|no|on|off|~)$/;
 const KEY = /^([A-Za-z0-9_][A-Za-z0-9_./-]*|'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")(\s*):(?=\s|$)/;
 const VALUE_PART = /'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|\s+|[^\s'"]+/g;
+const REQUIRED_ENV = /\$\{([A-Za-z_][A-Za-z0-9_]*)(:\?|\?)[^}]*\}/g;
+
+export function missingRequiredEnvVars(text: string, envKeys: readonly string[]): string[] {
+  const available = new Set(envKeys.map((key) => key.trim()).filter(Boolean));
+  const missing = new Set<string>();
+  for (const line of text.split("\n")) {
+    const cut = commentStart(line);
+    const body = (cut === -1 ? line : line.slice(0, cut)).replaceAll("$$", "\0");
+    for (const match of body.matchAll(REQUIRED_ENV)) {
+      if (!available.has(match[1])) missing.add(match[1]);
+    }
+  }
+  return [...missing];
+}
 
 function push(tokens: HighlightToken[], text: string, type: HighlightTokenType) {
   if (!text) return;

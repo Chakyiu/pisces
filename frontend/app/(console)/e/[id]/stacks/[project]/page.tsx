@@ -416,7 +416,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
                   ? <>Pisces found <span className="mono" translate="no">{project}</span> from container labels on {endpointName}. Paste a Compose file below to store it in Pisces and redeploy this stack. The stack name stays <span className="mono" translate="no">{project}</span>.</>
                   : <>Pisces has a record for {project} on {endpointName}, but the Compose file is missing. Paste a file below to store and redeploy it. The stack name stays <span className="mono" translate="no">{project}</span>.</>}
               </p>
-              <ComposeEditor value={compose} onChange={setCompose} disabled={Boolean(pending)} error={shownComposeError} />
+              <ComposeEditor value={compose} onChange={setCompose} disabled={Boolean(pending)} error={shownComposeError} envKeys={env.map((row) => row.key)} />
               <StackEnvEditor value={env} onChange={setEnv} disabled={Boolean(pending)} />
               <div className={`stack-editor-actions${dirty ? " is-dirty" : ""}`}>
                 <button className="btn primary" type="button" disabled={Boolean(pending) || !dirty || Boolean(composeProblem)} onClick={requestUpdate}>
@@ -427,7 +427,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
           ) : (
             <>
               <p className="stack-note">The stack name stays <span className="mono" translate="no">{project}</span>.</p>
-              <ComposeEditor value={compose} onChange={setCompose} disabled={Boolean(pending)} error={shownComposeError} />
+              <ComposeEditor value={compose} onChange={setCompose} disabled={Boolean(pending)} error={shownComposeError} envKeys={env.map((row) => row.key)} />
               <StackEnvEditor value={env} onChange={setEnv} disabled={Boolean(pending)} />
               <div className={`stack-editor-actions${dirty ? " is-dirty" : ""}`}><button className="btn primary" type="button" disabled={Boolean(pending) || !dirty || Boolean(composeProblem)} onClick={requestUpdate}>{pending === "update" ? "Updating…" : "Update the stack"}</button></div>
             </>
