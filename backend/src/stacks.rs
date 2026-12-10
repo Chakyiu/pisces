@@ -163,29 +163,32 @@ pub async fn start(
     project: &str,
     directory: &Path,
     compose_file: &Path,
+    env_file: Option<&Path>,
 ) -> Result<(), ApiError> {
-    run(project, directory, compose_file, None, "start", false, None).await
+    run(project, directory, compose_file, env_file, "start", false, None).await
 }
 
 pub async fn stop(
     project: &str,
     directory: &Path,
     compose_file: &Path,
+    env_file: Option<&Path>,
 ) -> Result<(), ApiError> {
-    run(project, directory, compose_file, None, "stop", false, None).await
+    run(project, directory, compose_file, env_file, "stop", false, None).await
 }
 
 pub async fn restart(
     project: &str,
     directory: &Path,
     compose_file: &Path,
+    env_file: Option<&Path>,
     repull: bool,
 ) -> Result<(), ApiError> {
     if repull {
-        run(project, directory, compose_file, None, "pull", false, None).await?;
-        run(project, directory, compose_file, None, "up", true, None).await
+        run(project, directory, compose_file, env_file, "pull", false, None).await?;
+        run(project, directory, compose_file, env_file, "up", true, None).await
     } else {
-        run(project, directory, compose_file, None, "restart", false, None).await
+        run(project, directory, compose_file, env_file, "restart", false, None).await
     }
 }
 

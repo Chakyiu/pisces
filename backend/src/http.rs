@@ -2506,10 +2506,17 @@ async fn stack_compose_lifecycle(
         .create_stack_dir(&endpoint.id, project)
         .map_err(ApiError::daemon)?;
     let compose_file = dir.join("compose.yaml");
+    // Lifecycle runs the committed compose.yaml, so interpolation reads the
+    // committed stack.env as well; without it Compose cannot resolve required
+    // variables the user already set.
+    let committed_env = stacks::committed_env_file(&dir);
+    let env_file = committed_env.is_file().then_some(committed_env);
     match action {
-        "start" => stacks::start(project, &dir, &compose_file).await,
-        "stop" => stacks::stop(project, &dir, &compose_file).await,
-        "restart" => stacks::restart(project, &dir, &compose_file, repull).await,
+        "start" => stacks::start(project, &dir, &compose_file, env_file.as_deref()).await,
+        "stop" => stacks::stop(project, &dir, &compose_file, env_file.as_deref()).await,
+        "restart" => {
+            stacks::restart(project, &dir, &compose_file, env_file.as_deref(), repull).await
+        }
         _ => Err(ApiError::validation("Unknown stack action.")),
     }
 }
