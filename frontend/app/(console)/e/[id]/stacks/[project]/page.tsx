@@ -14,6 +14,7 @@ import { ComposeEditor } from "../compose-editor";
 import { StackEnvEditor, stackEnvPayload } from "../stack-env-editor";
 import type { EnvValue } from "../../../../../../lib/types";
 import { ImagePullConfirmDialog } from "../../../../../../components/image-pull-confirm-dialog";
+import { EnvChangedNotice } from "../../../../../../components/env-changed-notice";
 import { StackAiAccess } from "../../../../../../components/container-ai-access";
 import { unifiedDiff } from "../../../../../../lib/diff";
 import { changedEnvKeys, listedNames } from "../../../../../../lib/ux";
@@ -527,7 +528,7 @@ function StackUpdatePreview({
           <div key={index} className={line.kind}>{line.text}</div>
         ))}
       </div>
-      <p>{keys.length ? `Environment keys changed: ${keys.join(", ")}. Values stay hidden.` : "No environment keys changed."}</p>
+      <EnvChangedNotice keys={keys} />
     </>
   );
 }

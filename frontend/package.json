@@ -12,6 +12,7 @@
     "test:compose-yaml": "node --test lib/compose-yaml.test.mjs",
     "test:api": "node --test lib/api.test.mjs",
     "test:ux": "node --test lib/ux.test.mjs",
+    "test:env-changed-notice": "node --test components/env-changed-notice.test.mjs",
     "test:compose-highlight": "node --test lib/compose-highlight.test.mjs"
   },
   "dependencies": {
