@@ -45,6 +45,15 @@ export function StackEnvEditor({
     if (toDotenv(parseDotenv(bulk)) !== external) setBulk(external);
   }, [bulk, external]);
   const [revealed, setRevealed] = useState<Record<number, boolean>>({});
+  const allRevealed = value.length > 0 && value.every((_, index) => revealed[index]);
+
+  function toggleAll() {
+    if (allRevealed) {
+      setRevealed({});
+      return;
+    }
+    setRevealed(Object.fromEntries(value.map((_, index) => [index, true])));
+  }
 
   function syncBulk(rows: EnvValue[]) {
     setBulk(toDotenv(rows));
@@ -114,6 +123,19 @@ export function StackEnvEditor({
         </label>
       ) : (
         <div className="edit-rows">
+          {value.length ? (
+            <div className="env-bulk">
+              <button
+                className="btn"
+                type="button"
+                disabled={disabled}
+                aria-label={allRevealed ? "Hide all environment" : "Reveal all environment"}
+                onClick={toggleAll}
+              >
+                {allRevealed ? "Hide all environment" : "Reveal all environment"}
+              </button>
+            </div>
+          ) : null}
           {value.map((row, index) => (
             <div className="edit-row env-edit-row" key={index}>
               <input
