@@ -796,11 +796,12 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
   background: var(--scrim);
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: var(--space-6);
   z-index: 10;
 }
 .dialog {
-  width: min(440px, 100%);
+  width: min(440px, calc(100vw - var(--space-6) - var(--space-6)));
+  min-width: 0;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1244,6 +1245,7 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
     min-width: 0;
     overflow-x: auto;
   }
+  .env-changed-head { display: grid; gap: var(--space-1); }
 
   .scrim {
     align-items: end;
