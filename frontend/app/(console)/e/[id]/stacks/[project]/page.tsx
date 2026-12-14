@@ -454,7 +454,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
         </Dialog>
       ) : null}
       {confirmUpdate ? (
-        <Dialog title="Are you sure?" titleIcon={<Icon name="warning" />} onClose={() => setConfirmUpdate(false)}>
+        <Dialog title="Are you sure?" titleIcon={<Icon name="warning" />} onClose={() => setConfirmUpdate(false)} className="stack-update-dialog">
           <p>Do you want to force an update of the stack?</p>
           <div className="repull-toggle">
             <span id="repull-update-label">Re-pull image and redeploy</span>
@@ -521,7 +521,7 @@ function StackUpdatePreview({
   }
   const keys = changedEnvKeys(before, stackEnvPayload(env));
   return (
-    <>
+    <div className="stack-update-preview">
       <h3>Compose changes</h3>
       <div className="diff" role="group" tabIndex={0} aria-label="Compose changes">
         {diff.length === 0 ? <div className="ctx">No compose changes.</div> : diff.map((line, index) => (
@@ -529,6 +529,6 @@ function StackUpdatePreview({
         ))}
       </div>
       <EnvChangedNotice keys={keys} />
-    </>
+    </div>
   );
 }
