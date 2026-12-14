@@ -237,6 +237,23 @@ pub struct LogLine {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntryOut {
+    pub name: String,
+    pub kind: String,
+    pub permissions: String,
+    pub size_bytes: Option<u64>,
+    pub modified_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileListOut {
+    pub path: String,
+    pub entries: Vec<FileEntryOut>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Overview {
@@ -481,6 +498,213 @@ pub async fn resize_console_exec(docker: &Docker, exec_id: &str, width: u16, hei
     }
     let resize = docker.resize_exec(exec_id, ResizeExecOptions { width, height });
     let _ = tokio::time::timeout(Duration::from_secs(2), resize).await;
+}
+
+const FILE_OUTPUT_CAP: usize = 2 * 1024 * 1024;
+
+/// NUL-delimited records keep whitespace and control characters in names intact.
+/// The path travels as an argv value, never inside the shell script text.
+const FILE_LIST_SCRIPT: &str = r#"dir=$1
+if [ ! -e "$dir" ] && [ ! -h "$dir" ]; then exit 65; fi
+if [ ! -d "$dir" ]; then exit 65; fi
+if [ ! -r "$dir" ] || [ ! -x "$dir" ]; then exit 66; fi
+command -v stat >/dev/null 2>&1 || exit 67
+cd "$dir" 2>/dev/null || exit 66
+count=0
+for name in * .[!.]* ..?*; do
+  [ -e "$name" ] || [ -h "$name" ] || continue
+  meta=$(stat -L -c '%f %s %Y' "./$name" 2>/dev/null) || meta=$(stat -c '%f %s %Y' "./$name" 2>/dev/null) || continue
+  count=$((count + 1))
+  if [ "$count" -gt 5000 ]; then exit 68; fi
+  printf '%s\0%s\0' "$name" "$meta"
+done
+exit 0
+"#;
+
+pub fn files_path(raw: Option<&str>) -> Result<String, ApiError> {
+    let raw = raw.unwrap_or("/");
+    if raw.is_empty() {
+        return Ok("/".to_string());
+    }
+    if raw.len() > 4096 || !raw.starts_with('/') || raw.contains('\0') {
+        return Err(ApiError::validation("That folder path is not valid."));
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+pub async fn list_files(id: &str, path: &str) -> Result<FileListOut, ApiError> {
+    let path = files_path(Some(path))?;
+    let docker = docker()?;
+    let exec = timed(docker.create_exec(
+        id,
+        CreateExecOptions::<String> {
+            cmd: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                FILE_LIST_SCRIPT.to_string(),
+                "pisces-files".to_string(),
+                path.clone(),
+            ]),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            tty: Some(false),
+            privileged: Some(false),
+            ..Default::default()
+        },
+    ))
+    .await?;
+    let started = timed(docker.start_exec(
+        &exec.id,
+        Some(StartExecOptions {
+            detach: false,
+            tty: false,
+            output_capacity: Some(FILE_OUTPUT_CAP),
+        }),
+    ))
+    .await?;
+    let mut output = match started {
+        StartExecResults::Attached { output, input } => {
+            drop(input);
+            output
+        }
+        StartExecResults::Detached => {
+            return Err(ApiError::daemon("Docker did not attach the file listing."));
+        }
+    };
+
+    let collect = async {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        while let Some(item) = output.next().await {
+            let chunk = item.map_err(map_err)?;
+            let (bytes, err) = match chunk {
+                LogOutput::StdOut { message } | LogOutput::Console { message } => (message, false),
+                LogOutput::StdErr { message } => (message, true),
+                LogOutput::StdIn { .. } => continue,
+            };
+            let target = if err { &mut stderr } else { &mut stdout };
+            if target.len() + bytes.len() > FILE_OUTPUT_CAP {
+                return Err(ApiError::daemon("The folder listing is too large."));
+            }
+            target.extend_from_slice(&bytes);
+        }
+        Ok::<(Vec<u8>, Vec<u8>), ApiError>((stdout, stderr))
+    };
+    let (stdout, stderr) = match tokio::time::timeout(TIMEOUT, collect).await {
+        Ok(result) => result?,
+        Err(_) => return Err(ApiError::daemon(ENGINE_DOWN)),
+    };
+
+    let exit = exec_exit_code(&docker, &exec.id).await?;
+    match exit {
+        Some(0) => {
+            let entries = parse_file_entries(&stdout)?;
+            Ok(FileListOut { path, entries })
+        }
+        Some(65) => Err(ApiError::not_found(format!(
+            "{path} was not found or is not a folder."
+        ))),
+        Some(66) => Err(ApiError::forbidden(format!(
+            "Permission denied for {path}. Check the container user's read permission, then try again."
+        ))),
+        Some(67) => Err(ApiError::daemon(
+            "This container does not have the stat tool needed to list files.",
+        )),
+        Some(68) => Err(ApiError::daemon(
+            "This folder has too many entries to list.",
+        )),
+        Some(code) => {
+            let detail = String::from_utf8_lossy(&stderr).trim().to_string();
+            if detail.is_empty() {
+                Err(ApiError::daemon(format!(
+                    "The container could not list files (exit {code})."
+                )))
+            } else {
+                Err(ApiError::daemon(scrub(&detail)))
+            }
+        }
+        None => Err(ApiError::daemon("The file listing did not finish.")),
+    }
+}
+
+async fn exec_exit_code(docker: &Docker, exec_id: &str) -> Result<Option<i64>, ApiError> {
+    for _ in 0..20 {
+        let inspected = timed(docker.inspect_exec(exec_id)).await?;
+        if inspected.running != Some(true) {
+            return Ok(inspected.exit_code);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(None)
+}
+
+fn parse_file_entries(bytes: &[u8]) -> Result<Vec<FileEntryOut>, ApiError> {
+    let malformed = || ApiError::daemon("The container returned a file listing Pisces could not read.");
+    let mut entries = Vec::new();
+    let mut fields = bytes.split(|byte| *byte == 0).peekable();
+    while let Some(name_bytes) = fields.next() {
+        if name_bytes.is_empty() && fields.peek().is_none() {
+            break;
+        }
+        let Some(meta_bytes) = fields.next() else {
+            return Err(malformed());
+        };
+        let meta = std::str::from_utf8(meta_bytes).map_err(|_| malformed())?;
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+        if parts.len() != 3 || name_bytes.is_empty() {
+            return Err(malformed());
+        }
+        let mode = u32::from_str_radix(parts[0], 16).map_err(|_| malformed())?;
+        let size = parts[1].parse::<u64>().map_err(|_| malformed())?;
+        let modified_at = parts[2].parse::<i64>().map_err(|_| malformed())?;
+        let directory = mode & 0o170000 == 0o040000;
+        entries.push(FileEntryOut {
+            name: String::from_utf8_lossy(name_bytes).into_owned(),
+            kind: if directory { "folder" } else { "file" }.to_string(),
+            permissions: permission_string(mode, directory),
+            size_bytes: if directory { None } else { Some(size) },
+            modified_at,
+        });
+    }
+    Ok(entries)
+}
+
+fn permission_string(mode: u32, directory: bool) -> String {
+    let mut out = String::with_capacity(10);
+    out.push(if directory { 'd' } else { '-' });
+    for shift in [6_u32, 3, 0] {
+        out.push(if mode & (4 << shift) != 0 { 'r' } else { '-' });
+        out.push(if mode & (2 << shift) != 0 { 'w' } else { '-' });
+        let execute = mode & (1 << shift) != 0;
+        let special = match shift {
+            6 => mode & 0o4000 != 0,
+            3 => mode & 0o2000 != 0,
+            _ => mode & 0o1000 != 0,
+        };
+        out.push(match (shift == 0, special, execute) {
+            (true, true, true) => 't',
+            (true, true, false) => 'T',
+            (false, true, true) => 's',
+            (false, true, false) => 'S',
+            (_, false, true) => 'x',
+            (_, false, false) => '-',
+        });
+    }
+    out
 }
 
 /// Live resource samples. Docker pushes about one record a second until the
@@ -2702,6 +2926,51 @@ mod tests {
         assert_eq!(console_user(None).ok(), Some(None));
         assert_eq!(console_user(Some("root")).ok(), Some(Some("0")));
         assert!(console_user(Some("0;id")).is_err());
+    }
+
+    #[test]
+    fn file_paths_are_absolute_and_normalized() {
+        assert_eq!(files_path(None).unwrap(), "/");
+        assert_eq!(files_path(Some("/")).unwrap(), "/");
+        assert_eq!(files_path(Some("//etc//nginx/")).unwrap(), "/etc/nginx");
+        assert_eq!(files_path(Some("/etc/../var/./log")).unwrap(), "/var/log");
+        assert_eq!(files_path(Some("/../")).unwrap(), "/");
+        assert_eq!(files_path(Some("/folder name ")).unwrap(), "/folder name ");
+        assert!(files_path(Some("etc/passwd")).is_err());
+        assert!(files_path(Some("/etc\0passwd")).is_err());
+    }
+
+    #[test]
+    fn file_listing_parser_reads_nul_delimited_records() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"app config");
+        data.push(0);
+        data.extend_from_slice(b"41ed 4096 1760000000");
+        data.push(0);
+        data.extend_from_slice(b"line\nbreak");
+        data.push(0);
+        data.extend_from_slice(b"81a4 123 1760000100");
+        data.push(0);
+
+        let entries = parse_file_entries(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "app config");
+        assert_eq!(entries[0].kind, "folder");
+        assert_eq!(entries[0].permissions, "drwxr-xr-x");
+        assert_eq!(entries[0].size_bytes, None);
+        assert_eq!(entries[1].name, "line\nbreak");
+        assert_eq!(entries[1].kind, "file");
+        assert_eq!(entries[1].permissions, "-rw-r--r--");
+        assert_eq!(entries[1].size_bytes, Some(123));
+        assert_eq!(entries[1].modified_at, 1760000100);
+    }
+
+    #[test]
+    fn file_modes_include_special_bits() {
+        assert_eq!(permission_string(0o40700, true), "drwx------");
+        assert_eq!(permission_string(0o100640, false), "-rw-r-----");
+        assert_eq!(permission_string(0o104755, false), "-rwsr-xr-x");
+        assert_eq!(permission_string(0o101755, false), "-rwxr-xr-t");
     }
 
     fn cpu(

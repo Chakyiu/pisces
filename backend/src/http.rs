@@ -169,6 +169,11 @@ struct ConsoleQuery {
 }
 
 #[derive(Deserialize)]
+struct FilesQuery {
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ConsoleMessage {
     Input { data: String },
@@ -412,6 +417,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/endpoints/{id}/containers/{container_id}",
             get(container_detail).delete(delete_container),
+        )
+        .route(
+            "/api/endpoints/{id}/containers/{container_id}/files",
+            get(container_files),
         )
         .route(
             "/api/endpoints/{id}/containers/{container_id}/logs",
@@ -2711,6 +2720,23 @@ async fn container_detail(
     }
     redact_detail_for_agent(&principal, &mut detail);
     Ok(Json(detail))
+}
+
+async fn container_files(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, container_id)): Path<(String, String)>,
+    Query(query): Query<FilesQuery>,
+) -> Result<Json<docker::FileListOut>, ApiError> {
+    let endpoint = require_docker(&state, &id)?;
+    let container_id = docker::object_ref(&container_id)?;
+    if principal.is_agent() {
+        let value = container_access(&state, &endpoint.id, container_id).await?;
+        require_access_read(&value)?;
+    }
+    let path = docker::files_path(query.path.as_deref())?;
+    let files = docker::list_files(container_id, &path).await?;
+    Ok(Json(files))
 }
 
 async fn container_logs(
