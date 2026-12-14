@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import type { KeyboardEvent } from "react";
 import { ApiError, api } from "../lib/api";
 import { fileSize, joinPath, modifiedLabel, parentPath, sortFileEntries } from "../lib/files";
 import type { ContainerFileEntry, ContainerFileList } from "../lib/types";
@@ -78,6 +79,13 @@ export function ContainerFiles({
     setPath(next);
   }
 
+  function openOnEnter(event: KeyboardEvent<HTMLButtonElement>, next: string) {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    event.stopPropagation();
+    openPath(next);
+  }
+
   const shown = sortFileEntries(entries).filter((entry) => !query || entry.name.toLowerCase().includes(query));
   const parent = parentPath(path);
   const loading = status === "loading";
@@ -103,6 +111,7 @@ export function ContainerFiles({
               event.stopPropagation();
               openPath(parent);
             }}
+            onKeyDown={(event) => openOnEnter(event, parent)}
           >
             {nameContent("up", "..")}
           </button>
@@ -211,6 +220,7 @@ export function ContainerFiles({
                                   event.stopPropagation();
                                   openPath(joinPath(path, entry.name));
                                 }}
+                                onKeyDown={(event) => openOnEnter(event, joinPath(path, entry.name))}
                               >
                                 {nameContent(entry.kind, entry.name)}
                               </button>
