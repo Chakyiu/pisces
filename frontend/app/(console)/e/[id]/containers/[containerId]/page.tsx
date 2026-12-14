@@ -8,6 +8,7 @@ import type { ContainerDetail } from "../../../../../../lib/types";
 import { Badge, Dialog, ErrorState, Icon, Loading } from "../../../../../../components/bits";
 import { ContainerAiAccess } from "../../../../../../components/container-ai-access";
 import { ContainerConsole } from "../../../../../../components/container-console";
+import { ContainerFiles } from "../../../../../../components/container-files";
 import { ContainerStats } from "../../../../../../components/container-stats";
 import { CONTAINER_LOGS_SECTION_ID, ContainerLogs } from "../../../../../../components/container-logs";
 import { ContainerDuplicateDialog } from "../../../../../../components/container-duplicate-dialog";
@@ -15,12 +16,12 @@ import { ContainerSettingsDialog } from "../../../../../../components/container-
 import { DockerView, publishApiError } from "../../../../../../components/gate";
 import { PageFrame } from "../../../../../../components/shell";
 
-type ContainerTab = "logs" | "inspect" | "stats" | "console" | "attach";
+type ContainerTab = "logs" | "inspect" | "files" | "stats" | "console" | "attach";
 
-const CONTAINER_TABS: ContainerTab[] = ["inspect", "logs", "console", "stats", "attach"];
+const CONTAINER_TABS: ContainerTab[] = ["inspect", "files", "logs", "console", "stats", "attach"];
 
 function tabFromQuery(raw: string | null): ContainerTab | null {
-  if (raw === "logs" || raw === "inspect" || raw === "stats" || raw === "console" || raw === "attach") return raw;
+  if (raw === "logs" || raw === "inspect" || raw === "files" || raw === "stats" || raw === "console" || raw === "attach") return raw;
   if (raw === "details") return "inspect";
   return null;
 }
@@ -316,6 +317,7 @@ function Body({
           >
             {key === "logs" ? <><Icon name="logs" /> Logs</> : null}
             {key === "inspect" ? <><Icon name="eye" /> Inspect</> : null}
+            {key === "files" ? <><Icon name="folder" /> Files</> : null}
             {key === "stats" ? "Stats" : null}
             {key === "console" ? <><Icon name="console" /> Console</> : null}
             {key === "attach" ? "Attach" : null}
@@ -356,6 +358,22 @@ function Body({
           </div>
         </section>
         <ContainerAiAccess endpointId={endpointId} containerId={detail.id} containerName={detail.name} />
+      </section>
+      <section
+        id="container-panel-files"
+        className="stack-panel"
+        role="tabpanel"
+        aria-labelledby="container-tab-files"
+        hidden={tab !== "files"}
+      >
+        {tab === "files" ? (
+          <ContainerFiles
+            endpointId={endpointId}
+            containerId={containerId}
+            containerName={detail.name}
+            reload={reload}
+          />
+        ) : null}
       </section>
       <section
         id="container-panel-logs"

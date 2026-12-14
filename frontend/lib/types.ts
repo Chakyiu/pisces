@@ -83,6 +83,19 @@ export type ContainerDetail = {
 
 export type LogLine = { timestamp: string; stream: string; text: string };
 
+export type ContainerFileEntry = {
+  name: string;
+  kind: "folder" | "file";
+  permissions: string;
+  sizeBytes: number | null;
+  modifiedAt: number;
+};
+
+export type ContainerFileList = {
+  path: string;
+  entries: ContainerFileEntry[];
+};
+
 export type Overview = {
   engine: {
     version: string;
