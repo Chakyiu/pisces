@@ -71,3 +71,30 @@ test("a long key renders in full and chip styles wrap instead of truncating", ()
   assert.match(block, /overflow-wrap:\s*anywhere/);
   assert.doesNotMatch(block, /text-overflow|white-space:\s*nowrap/);
 });
+
+test("update dialog scrolls the diff and key list without forcing short lists taller", () => {
+  const page = readFileSync(join(frontendRoot, "app", "(console)", "e", "[id]", "stacks", "[project]", "page.tsx"), "utf8");
+  const dialogTag = page.split("\n").find((line) => line.includes('<Dialog title="Are you sure?"')) ?? "";
+  assert.ok(dialogTag.includes('className="stack-update-dialog"'));
+  assert.match(page, /<div className="stack-update-preview">/);
+  assert.ok(page.indexOf("<StackUpdatePreview") < page.indexOf('className="dialog-actions stack-update-actions"'));
+
+  const css = readFileSync(join(frontendRoot, "app", "globals.css"), "utf8");
+  const dialog = /\.dialog\.stack-update-dialog\s*\{(?<rules>[^}]*)\}/.exec(css)?.groups?.rules ?? "";
+  assert.match(dialog, /max-height:/);
+  assert.match(dialog, /display:\s*flex/);
+  assert.match(dialog, /overflow:\s*hidden/);
+
+  const preview = /\.stack-update-preview\s*\{(?<rules>[^}]*)\}/.exec(css)?.groups?.rules ?? "";
+  assert.match(preview, /flex:\s*0 1 auto/);
+  assert.match(preview, /min-height:\s*0/);
+  assert.match(preview, /overflow-y:\s*auto/);
+
+  const diff = /^\.diff\s*\{(?<rules>[^}]*)\}/m.exec(css)?.groups?.rules ?? "";
+  assert.match(diff, /overflow:\s*auto/);
+
+  const keys = /\.stack-update-preview \.env-key-list\s*\{(?<rules>[^}]*)\}/.exec(css)?.groups?.rules ?? "";
+  assert.match(keys, /max-height:\s*180px/);
+  assert.match(keys, /overflow-y:\s*auto/);
+  assert.doesNotMatch(keys, /(^|[;\s])height:/);
+});

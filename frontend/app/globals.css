@@ -816,6 +816,23 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
   max-height: calc(100vh - 48px);
   overflow-y: auto;
 }
+.dialog.stack-update-dialog {
+  max-height: calc(100vh - var(--space-6) - var(--space-6));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.stack-update-dialog > :not(.stack-update-preview) { flex: none; }
+.stack-update-preview {
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+.stack-update-preview .env-key-list {
+  max-height: 180px;
+  overflow-y: auto;
+}
 .dialog h2 { margin: 0; font-size: 18px; font-weight: 600; }
 .dialog-title-icon {
   width: var(--space-12);
