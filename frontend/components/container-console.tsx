@@ -9,6 +9,13 @@ import { Icon } from "./bits";
 type Connection = { shell: string; user: string };
 type Status = "disconnected" | "connecting" | "connected" | "disconnecting" | "error";
 
+const shellNames: Record<string, string> = {
+  auto: "the best available shell",
+  sh: "/bin/sh",
+  bash: "/bin/bash",
+  ash: "/bin/ash",
+};
+
 export function ContainerConsole({
   endpointId,
   containerId,
@@ -27,7 +34,7 @@ export function ContainerConsole({
   const terminal = useRef<Terminal | null>(null);
   const fitAddon = useRef<FitAddon | null>(null);
   const socket = useRef<WebSocket | null>(null);
-  const [shell, setShell] = useState("sh");
+  const [shell, setShell] = useState("auto");
   const [user, setUser] = useState("default");
   const [connection, setConnection] = useState<Connection | null>(null);
   const [status, setStatus] = useState<Status>("disconnected");
@@ -100,7 +107,7 @@ export function ContainerConsole({
     term.writeln(
       attach
         ? "\r\nAttaching to the main process…"
-        : `\r\nConnecting to ${connection.shell === "sh" ? "/bin/sh" : `/bin/${connection.shell}`}…`,
+        : `\r\nConnecting to ${shellNames[connection.shell] ?? connection.shell}…`,
     );
 
     const query = new URLSearchParams({ shell: connection.shell, user: connection.user });
@@ -193,6 +200,7 @@ export function ContainerConsole({
               <label className="console-choice">
                 <span>Shell</span>
                 <select className="select" value={shell} disabled={status === "connecting" || status === "connected" || status === "disconnecting"} onChange={(event) => setShell(event.target.value)}>
+                  <option value="auto">Auto (bash/ash/sh)</option>
                   <option value="sh">/bin/sh</option>
                   <option value="bash">/bin/bash</option>
                   <option value="ash">/bin/ash</option>
