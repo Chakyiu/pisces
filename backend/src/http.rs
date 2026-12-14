@@ -2887,15 +2887,15 @@ fn websocket_same_origin(headers: &HeaderMap) -> bool {
 async fn console_socket(
     mut socket: WebSocket,
     container_id: String,
-    command: &'static str,
+    command: docker::ConsoleCommand,
     user: Option<&'static str>,
 ) {
-    let (docker, exec_id) = match docker::create_console_exec(&container_id, command, user).await {
+    let (docker, exec_id) = match docker::create_console_exec(&container_id, &command, user).await {
         Ok(exec) => exec,
         Err(_) => {
             send_console_error(
                 &mut socket,
-                format!("Could not start {command}. Confirm the container is running and that shell is installed."),
+                format!("Could not start {}. Confirm the container is running and that shell is installed.", command.label),
             )
             .await;
             return;
@@ -2910,7 +2910,7 @@ async fn console_socket(
         Err(_) => {
             send_console_error(
                 &mut socket,
-                format!("Could not start {command}. Confirm the container is running and that shell is installed."),
+                format!("Could not start {}. Confirm the container is running and that shell is installed.", command.label),
             )
             .await;
             return;
@@ -2951,10 +2951,10 @@ async fn console_socket(
                     let bytes = line.into_bytes();
                     if first_output {
                         first_output = false;
-                        if missing_console_shell(&bytes, command) {
+                        if missing_console_shell(&bytes, command.probe) {
                             send_console_error(
                                 &mut socket,
-                                format!("The selected shell {command} is not installed in this container. Choose another shell."),
+                                format!("The selected shell {} is not installed in this container. Choose another shell.", command.probe),
                             )
                             .await;
                             break;

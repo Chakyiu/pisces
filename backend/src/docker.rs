@@ -437,11 +437,37 @@ pub async fn inspect_container(id: &str) -> Result<ContainerDetail, ApiError> {
     Ok(detail_out(inspected, summary.as_ref()))
 }
 
-pub fn console_command(value: Option<&str>) -> Result<&'static str, ApiError> {
-    match value.unwrap_or("sh") {
-        "sh" => Ok("/bin/sh"),
-        "bash" => Ok("/bin/bash"),
-        "ash" => Ok("/bin/ash"),
+const AUTO_CONSOLE_SCRIPT: &str = "if [ -x /bin/bash ]; then exec /bin/bash -i; elif [ -x /bin/ash ]; then exec /bin/ash -i; else exec /bin/sh -i; fi";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsoleCommand {
+    pub argv: Vec<String>,
+    pub label: &'static str,
+    pub probe: &'static str,
+}
+
+fn interactive_shell(shell: &'static str) -> ConsoleCommand {
+    ConsoleCommand {
+        argv: vec![shell.to_string(), "-i".to_string()],
+        label: shell,
+        probe: shell,
+    }
+}
+
+pub fn console_command(value: Option<&str>) -> Result<ConsoleCommand, ApiError> {
+    match value.unwrap_or("auto") {
+        "auto" => Ok(ConsoleCommand {
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                AUTO_CONSOLE_SCRIPT.to_string(),
+            ],
+            label: "the best available shell",
+            probe: "/bin/sh",
+        }),
+        "sh" => Ok(interactive_shell("/bin/sh")),
+        "bash" => Ok(interactive_shell("/bin/bash")),
+        "ash" => Ok(interactive_shell("/bin/ash")),
         _ => Err(ApiError::validation("Choose a supported shell.")),
     }
 }
@@ -456,14 +482,14 @@ pub fn console_user(value: Option<&str>) -> Result<Option<&'static str>, ApiErro
 
 pub async fn create_console_exec(
     container_id: &str,
-    command: &'static str,
+    command: &ConsoleCommand,
     user: Option<&'static str>,
 ) -> Result<(Docker, String), ApiError> {
     let docker = docker()?;
     let exec = timed(docker.create_exec(
         container_id,
         CreateExecOptions::<String> {
-            cmd: Some(vec![command.to_string()]),
+            cmd: Some(command.argv.clone()),
             user: user.map(str::to_string),
             attach_stdin: Some(true),
             attach_stdout: Some(true),
@@ -2915,9 +2941,18 @@ mod tests {
 
     #[test]
     fn console_shells_are_allowlisted() {
-        assert_eq!(console_command(None).ok(), Some("/bin/sh"));
-        assert_eq!(console_command(Some("bash")).ok(), Some("/bin/bash"));
-        assert_eq!(console_command(Some("ash")).ok(), Some("/bin/ash"));
+        let auto = console_command(None).expect("auto shell");
+        assert_eq!(auto.argv[2], AUTO_CONSOLE_SCRIPT);
+        assert!(AUTO_CONSOLE_SCRIPT.starts_with("if [ -x /bin/bash ]"));
+        assert_eq!(console_command(Some("sh")).unwrap().argv, ["/bin/sh", "-i"]);
+        assert_eq!(
+            console_command(Some("bash")).unwrap().argv,
+            ["/bin/bash", "-i"]
+        );
+        assert_eq!(
+            console_command(Some("ash")).unwrap().argv,
+            ["/bin/ash", "-i"]
+        );
         assert!(console_command(Some("/bin/sh -c id")).is_err());
     }
 
