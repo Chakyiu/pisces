@@ -188,13 +188,40 @@ test("an unknown payload key is listed rather than silently dropped", () => {
 });
 
 test("stack apply actions leave the payload to the compose diff", () => {
+  assert.deepEqual(effectiveFields("stack-create", { project: "shop", compose: "services: {}", repull: false }), []);
   assert.deepEqual(effectiveFields("stack-update", { project: "shop", compose: "services: {}" }), []);
+});
+
+test("stack review explains registry pulls and container replacement outside the Compose diff", () => {
+  const update = { project: "shop", compose: "services: {}", repull: true };
+  assert.match(value("stack-update", update, "Images"), /Pull images before updating/);
+  assert.match(value("stack-update", { ...update, repull: false }, "Images"), /without pulling/);
+  const restart = { action: "restart", repull: true };
+  assert.match(value("stack-restart", restart, "Images"), /pull images.*recreate containers.*without pulling/);
+  assert.doesNotMatch(rendered("stack-restart", restart), /only changes the stack's state/);
+  assert.match(value("stack-restart", { ...restart, repull: false }, "Configuration"), /without pulling/);
 });
 
 test("stack state actions state that the configuration is unchanged", () => {
   for (const action of ["stack-start", "stack-stop", "stack-restart"]) {
     assert.match(value(action, { action, repull: false }, "Configuration"), /Unchanged/);
     assert.deepEqual(effectiveFields(action, { action, repull: false }).filter((field) => field.label === "action"), []);
+  }
+});
+
+test("stack delete explains what is removed and keeps unexpected payload values hidden", () => {
+  const payload = { action: "delete" };
+  const fields = effectiveFields("stack-delete", payload);
+  assert.deepEqual(fields.map((field) => field.label), ["Containers", "Stack files", "AI access"]);
+  assert.match(value("stack-delete", payload, "Containers"), /remove.*containers.*Keep named volumes/);
+  assert.match(value("stack-delete", payload, "Stack files"), /managed stack.*Compose file.*stack\.env.*discovered stack.*external files untouched/);
+  assert.match(value("stack-delete", payload, "AI access"), /Remove.*policy/);
+
+  const unexpected = ["env", "labels", "mounts", "compose", "stack.env"];
+  for (const key of unexpected) {
+    const extra = { ...payload, [key]: "private-value" };
+    assert.match(value("stack-delete", extra, key), /value hidden/);
+    assert.doesNotMatch(rendered("stack-delete", extra), /private-value/);
   }
 });
 

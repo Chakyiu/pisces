@@ -76,6 +76,33 @@ test("dispatch maps lifecycle calls to proposals", async () => {
   assert.match(calls[0].path, /\/start$/);
 });
 
+test("stack arguments are validated before sending an API request", async () => {
+  const request = async () => assert.fail("invalid stack arguments reached the API");
+  const target = { endpointId: "local", project: "web" };
+  for (const project of ["", "../x", "bad/name", "new", "Upper", "a.b", "a".repeat(64)]) {
+    await assert.rejects(dispatch(request, "pisces_stack_delete", { ...target, project }), /project/);
+  }
+  await assert.rejects(dispatch(request, "pisces_stack_list", { endpointId: "../x" }), /endpointId/);
+  await assert.rejects(dispatch(request, "pisces_stack_list", { ...target, limit: 51 }), /limit/);
+  await assert.rejects(dispatch(request, "pisces_stack_create", target), /compose/);
+  await assert.rejects(dispatch(request, "pisces_stack_update", { ...target, compose: " " }), /compose/);
+  await assert.rejects(
+    dispatch(request, "pisces_stack_update", { ...target, compose: "services: {}", env: [] }),
+    /stack.env/,
+  );
+  await assert.rejects(dispatch(request, "pisces_stack_restart", { ...target, repull: "false" }), /repull/);
+  await assert.rejects(dispatch(request, "pisces_stack_apply", target), /Unknown tool/);
+});
+
+test("stack mutations never report a queued proposal without a pending API response", async () => {
+  for (const result of [null, {}, { id: "prp_1", status: "applied" }]) {
+    await assert.rejects(
+      dispatch(async () => result, "pisces_stack_start", { endpointId: "local", project: "web" }),
+      /pending stack proposal/,
+    );
+  }
+});
+
 test("tools/call writes an audit record and list does not", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pisces-mcp-audit-"));
   const logPath = path.join(dir, "pisces.jsonl");
@@ -145,13 +172,25 @@ test("tools/call writes an audit record and list does not", async () => {
 
 test("stdio server talks to Pisces", async () => {
   const seen = [];
+  const stacks = "/api/endpoints/local/stacks";
+  const stack = `${stacks}/web_1`;
+  const mutations = new Map([
+    [`POST ${stacks}`, "stack-create"],
+    [`PUT ${stack}`, "stack-update"],
+    [`POST ${stack}/start`, "stack-start"],
+    [`POST ${stack}/stop`, "stack-stop"],
+    [`POST ${stack}/restart`, "stack-restart"],
+    [`DELETE ${stack}`, "stack-delete"],
+  ]);
   function json(res, status, payload) {
     res.statusCode = status;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify(payload));
   }
   const api = createServer(async (req, res) => {
-    seen.push({ url: req.url, auth: req.headers.authorization ?? "" });
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push({ url: req.url, auth: req.headers.authorization ?? "", body: body ? JSON.parse(body) : null });
     const url = req.url ?? "";
     if (url === "/api/health") {
       json(res, 200, { ok: true });
@@ -163,6 +202,23 @@ test("stdio server talks to Pisces", async () => {
     }
     if (url.startsWith("/api/endpoints/local/containers/abc/start") && req.method === "POST") {
       json(res, 202, { id: "prp_9", status: "pending", action: "start", expiresAt: 1234 });
+      return;
+    }
+    if (url.startsWith(`${stacks}?`) && req.method === "GET") {
+      json(res, 200, { items: [{ project: "web_1" }], total: 1, nextCursor: null });
+      return;
+    }
+    if (url === stack && req.method === "GET") {
+      json(res, 200, { project: "web_1", env: [{ key: "PASSWORD", value: "" }] });
+      return;
+    }
+    if (url === `${stacks}/locked`) {
+      json(res, 403, { error: { message: "This stack is locked for the agent. private-value" } });
+      return;
+    }
+    const action = mutations.get(`${req.method} ${url}`);
+    if (action) {
+      json(res, 202, { id: "prp_10", status: "pending", action, expiresAt: 1234, payload: { compose: "hidden" } });
       return;
     }
     json(res, 500, { error: { message: `unexpected ${req.method} ${url}` } });
@@ -181,7 +237,13 @@ test("stdio server talks to Pisces", async () => {
     assert.equal(init.result.serverInfo.name, "pisces-ai");
     client.notify("notifications/initialized");
     const listed = await client.request("tools/list");
-    assert.ok(listed.result.tools.some((tool) => tool.name === "pisces_container_start"));
+    const tools = listed.result.tools.map((tool) => tool.name);
+    for (const action of ["list", "get", "logs", "start", "stop", "restart"]) {
+      assert.ok(tools.includes(`pisces_container_${action}`));
+    }
+    for (const action of ["list", "get", "create", "update", "start", "stop", "restart", "delete"]) {
+      assert.ok(tools.includes(`pisces_stack_${action}`));
+    }
 
     const health = JSON.parse(await tool(client, "pisces_health", {}));
     assert.equal(health.ok, true);
@@ -193,7 +255,47 @@ test("stdio server talks to Pisces", async () => {
       await tool(client, "pisces_container_start", { endpointId: "local", containerId: "abc" }),
     );
     assert.equal(proposal.proposalId, "prp_9");
-    assert.match(seen[0].auth, /^Bearer pisces_agent_/);
+    const target = { endpointId: "local", project: "web_1" };
+    const list = JSON.parse(await tool(client, "pisces_stack_list", {
+      endpointId: "local", q: "web", limit: 5, cursor: "10",
+    }));
+    assert.deepEqual(list.items, [{ project: "web_1" }]);
+    const query = new URL(seen.at(-1).url, base).searchParams;
+    assert.deepEqual(Object.fromEntries(query), { q: "web", limit: "5", cursor: "10" });
+    const detail = JSON.parse(await tool(client, "pisces_stack_get", target));
+    assert.deepEqual(detail.env, [{ key: "PASSWORD", value: "" }]);
+    const compose = "services:\n  web:\n    image: nginx\n    environment: {MODE: private-value}\n";
+    for (const [action, params, body] of [
+      ["create", { compose }, { project: "web_1", compose }],
+      ["update", { compose, repull: true }, { project: "web_1", compose, repull: true }],
+      ["start", {}, null],
+      ["stop", {}, null],
+      ["restart", { repull: false }, { repull: false }],
+      ["delete", {}, null],
+    ]) {
+      const result = JSON.parse(await tool(client, `pisces_stack_${action}`, { ...target, ...params }));
+      assert.deepEqual(seen.at(-1).body, body);
+      assert.equal(result.proposalId, "prp_10");
+      assert.equal(result.status, "pending");
+      assert.equal(result.action, `stack-${action}`);
+      assert.equal(result.expiresAt, 1234);
+      assert.match(result.message, /operator confirmation/);
+      assert.equal(result.payload, undefined);
+    }
+    const denied = await client.request("tools/call", {
+      name: "pisces_stack_update", arguments: { ...target, project: "locked", compose },
+    });
+    assert.equal(denied.result.isError, true);
+    assert.match(denied.result.content[0].text, /403.*locked/);
+    assert.ok(seen.every(({ auth }) => auth === "Bearer pisces_agent_test"));
+    const log = fs.readFileSync(path.join(auditDir, "audit.jsonl"), "utf8");
+    assert.doesNotMatch(log, /private-value|"compose"|"env"/);
+    const records = log.trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(records.find((row) => row.tool === "pisces_stack_update").args, {
+      ...target, repull: true,
+    });
+    assert.equal(records.at(-1).outcome, "error");
+    assert.equal(records.at(-1).error, "Pisces API 403");
   } finally {
     await client.stop();
     api.close();

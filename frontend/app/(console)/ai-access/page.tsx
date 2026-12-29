@@ -4,12 +4,11 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ApiError, api } from "../../../lib/api";
 import { atTime, left } from "../../../lib/format";
-import type { AgentCredential, AiAccessItem, Endpoint, IssuedCredential } from "../../../lib/types";
+import type { AgentCredential, AiAccessItem, AiAccessState, Endpoint, IssuedCredential, StackAiAccessItem } from "../../../lib/types";
 import { Dialog, ErrorState, Icon, Loading } from "../../../components/bits";
 import { AiAccessTabs } from "../../../components/ai-access-tabs";
 import { PageFrame, useConsole } from "../../../components/shell";
 
-type Counts = { read: number; operate: number; locked: number };
 type Capability = AgentCredential["accessTier"];
 
 const CAPABILITY_CHOICES: { value: Capability; label: string; help: string }[] = [
@@ -21,12 +20,12 @@ const CAPABILITY_CHOICES: { value: Capability; label: string; help: string }[] =
   {
     value: "read",
     label: "Read",
-    help: "The token can read logs and non-secret details where the container policy allows it. It cannot create proposals.",
+    help: "The token can read container logs and inspect redacted container and stack details where their policies allow it. It cannot create proposals.",
   },
   {
     value: "operate",
     label: "Operate",
-    help: "Everything in Read, plus lifecycle and settings proposals where the container policy allows Operate.",
+    help: "Everything in Read, plus proposals to create containers and stacks. Changes to existing resources, including stack deletion, require an Operate policy.",
   },
 ];
 
@@ -72,7 +71,7 @@ export default function AiAccessPage() {
 }
 
 function CredentialScreen() {
-  const { endpoints, username } = useConsole();
+  const { username } = useConsole();
   const [credentials, setCredentials] = useState<AgentCredential[]>([]);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [message, setMessage] = useState("");
@@ -85,9 +84,6 @@ function CredentialScreen() {
   const [idleDays, setIdleDays] = useState("7");
   const [busy, setBusy] = useState("");
   const [alert, setAlert] = useState("");
-  const [counts, setCounts] = useState<Counts | null>(null);
-  const [openRows, setOpenRows] = useState<OpenRow[]>([]);
-  const [locking, setLocking] = useState("");
   const [pending, setPending] = useState(0);
 
   async function load(retry: boolean) {
@@ -108,32 +104,6 @@ function CredentialScreen() {
 
   useEffect(() => {
     let live = true;
-    async function collect() {
-      const totals: Counts = { read: 0, operate: 0, locked: 0 };
-      const rows: OpenRow[] = [];
-      let seen = false;
-      for (const endpoint of endpoints as Endpoint[]) {
-        if (endpoint.kind !== "docker") continue;
-        try {
-          const body = await api<{ items: AiAccessItem[] }>(`/api/ai-access/${endpoint.id}`);
-          seen = true;
-          for (const item of body.items) {
-            if (item.state === "operate") totals.operate += 1;
-            else if (item.state === "read") totals.read += 1;
-            else totals.locked += 1;
-            if (item.state === "read" || item.state === "operate") {
-              rows.push({ ...item, endpointId: endpoint.id, endpointName: endpoint.name });
-            }
-          }
-        } catch {
-          // A down endpoint just drops out of the count.
-        }
-      }
-      if (live) {
-        setCounts(seen ? totals : null);
-        setOpenRows(rows);
-      }
-    }
     async function proposals() {
       try {
         const body = await api<{ items: { status: string }[] }>("/api/proposals");
@@ -142,10 +112,9 @@ function CredentialScreen() {
         // The queue count is decoration; the tab still opens.
       }
     }
-    void collect();
     void proposals();
     return () => { live = false; };
-  }, [endpoints, credentials]);
+  }, [credentials]);
 
   function openChooser() {
     setCapability("read");
@@ -178,29 +147,6 @@ function CredentialScreen() {
     }
   }
 
-  async function lock(row: OpenRow) {
-    if (row.forcedLocked) return;
-    setLocking(`${row.endpointId}:${row.containerId}`);
-    setAlert("");
-    try {
-      await api(`/api/ai-access/${row.endpointId}/${encodeURIComponent(row.containerId)}`, {
-        method: "PUT",
-        body: { state: "locked" },
-      });
-      setOpenRows((current) => current.filter((item) => item.endpointId !== row.endpointId || item.containerId !== row.containerId));
-      setCounts((current) => current ? {
-        ...current,
-        read: current.read - (row.state === "read" ? 1 : 0),
-        operate: current.operate - (row.state === "operate" ? 1 : 0),
-        locked: current.locked + 1,
-      } : current);
-    } catch (err) {
-      setAlert(err instanceof ApiError ? err.message : "Lock failed. This container's access did not change.");
-    } finally {
-      setLocking("");
-    }
-  }
-
   async function revoke() {
     if (!revoking) return;
     setBusy("revoke");
@@ -218,7 +164,6 @@ function CredentialScreen() {
     }
   }
 
-  const open = counts ? `${counts.read} Read · ${counts.operate} Operate · ${counts.locked} Locked` : "—";
   const activeOperate = credentials.some((item) => item.state === "active" && item.accessTier === "operate");
   const selectedCapability = CAPABILITY_CHOICES.find((item) => item.value === capability) ?? CAPABILITY_CHOICES[1];
 
@@ -295,57 +240,16 @@ function CredentialScreen() {
             </div>
           )}
           <p className="ai-help" style={{ padding: "0 16px 16px" }}>
-            Containers open by policy: {open}. A token capability and a container policy both have to allow access;
-            the narrower one wins. Your own sign-in secrets are not managed here and are never displayed in Pisces.
+            The token and the policy for each container or stack must both allow access. Stack and container
+            policies are independent. Your sign-in secrets are never displayed here.
           </p>
         </section>
       ) : null}
       {status === "ready" ? (
-        <section className="widget">
-          <div className="widget-head">
-            <div className="widget-title">Authorized containers</div>
-          </div>
-          {openRows.length === 0 ? (
-            <p className="ai-help" style={{ padding: "0 16px 16px" }}>
-              No containers are open for Read or Operate. The default is Locked.
-            </p>
-          ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Container</th>
-                    <th>Environment</th>
-                    <th>Access</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {openRows.map((row) => (
-                    <tr key={`${row.endpointId}:${row.containerId}`}>
-                      <td className="name-cell cell-name" title={row.containerName}>
-                        <Link className="name-link" href={`/e/${row.endpointId}/containers/${encodeURIComponent(row.containerId)}`}>{row.containerName}</Link>
-                      </td>
-                      <td className="cell-secondary">{row.endpointName}</td>
-                      <td className="cell-status">{row.state === "operate" ? "Operate" : "Read"}</td>
-                      <td className="cell-action">
-                        <button
-                          className="btn"
-                          type="button"
-                          disabled={row.forcedLocked || locking === `${row.endpointId}:${row.containerId}`}
-                          title={row.forcedLocked ? row.reason : `Lock ${row.containerName}`}
-                          onClick={() => void lock(row)}
-                        >
-                          {locking === `${row.endpointId}:${row.containerId}` ? "Locking…" : "Lock"}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+        <>
+          <AuthorizedResources kind="container" />
+          <AuthorizedResources kind="stack" />
+        </>
       ) : null}
       {status === "ready" && (activeOperate || pending > 0) ? (
         <p className="ai-help">
@@ -403,7 +307,7 @@ function CredentialScreen() {
           <>
             <p>
               Calls with {revoking.id} stop at once. Other credentials keep their own capability and validity.
-              Your browser session keeps working, and no container&apos;s Locked, Read, or Operate setting changes.
+              Your browser session keeps working, and container and stack policies stay the same.
             </p>
             <div className="dialog-actions">
               <button className="btn" data-focus="first" type="button" onClick={() => setRevoking(null)}>Cancel</button>
@@ -423,7 +327,133 @@ function CredentialScreen() {
   );
 }
 
-type OpenRow = AiAccessItem & { endpointId: string; endpointName: string };
+type PolicyRow = { endpoint: Endpoint; id: string; name: string; state: AiAccessState };
+
+function AuthorizedResources({ kind }: { kind: "container" | "stack" }) {
+  const { endpoints, ready } = useConsole();
+  const [rows, setRows] = useState<PolicyRow[] | null>(null);
+  const [unavailable, setUnavailable] = useState<string[]>([]);
+  const [locking, setLocking] = useState("");
+  const [error, setError] = useState("");
+  const stack = kind === "stack";
+  const base = stack ? "/api/ai-access/stacks" : "/api/ai-access";
+  const title = stack ? "Authorized stacks" : "Authorized containers";
+
+  useEffect(() => {
+    if (!ready) return;
+    let live = true;
+    async function collect() {
+      const policies: PolicyRow[] = [];
+      const failed: string[] = [];
+      for (const endpoint of endpoints) {
+        if (endpoint.kind !== "docker") continue;
+        try {
+          const { items } = await api<{ items: (AiAccessItem | StackAiAccessItem)[] }>(`${base}/${endpoint.id}`);
+          for (const item of items) {
+            const id = "project" in item ? item.project : item.containerId;
+            const name = "project" in item ? item.project : item.containerName;
+            policies.push({ endpoint, id, name, state: item.forcedLocked ? "locked" : item.state });
+          }
+        } catch {
+          failed.push(endpoint.name);
+        }
+      }
+      if (live) {
+        setRows(policies);
+        setUnavailable(failed);
+      }
+    }
+    void collect();
+    return () => { live = false; };
+  }, [base, endpoints, ready]);
+
+  function policyPath(row: PolicyRow) {
+    return `${base}/${row.endpoint.id}/${encodeURIComponent(row.id)}`;
+  }
+
+  async function lock(row: PolicyRow) {
+    const path = policyPath(row);
+    setLocking(path);
+    setError("");
+    try {
+      await api(path, { method: "PUT", body: { state: "locked" } });
+      setRows((current) => current?.map((item) =>
+        item.endpoint.id === row.endpoint.id && item.id === row.id ? { ...item, state: "locked" } : item
+      ) ?? null);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : `Lock failed. Access to ${row.name} did not change.`);
+    } finally {
+      setLocking("");
+    }
+  }
+
+  const open = rows?.filter((row) => row.state === "read" || row.state === "operate") ?? [];
+  const read = open.filter((row) => row.state === "read").length;
+
+  return (
+    <section className="widget" aria-label={title}>
+      <div className="widget-head">
+        <div className="widget-title">{title}</div>
+        <div className="grow" />
+        {rows && unavailable.length === 0 ? (
+          <span className="note" role="status">{read} Read · {open.length - read} Operate · {rows.length - open.length} Locked</span>
+        ) : null}
+      </div>
+      {error ? <div className="alert bad" role="alert">{error}</div> : null}
+      {unavailable.length > 0 ? (
+        <div className="alert" role="alert">Could not load {kind} policies for {unavailable.join(", ")}.</div>
+      ) : null}
+      {!rows ? <Loading noun={`${kind} policies`} /> : null}
+      {rows && open.length === 0 && unavailable.length === 0 ? (
+        <p className="ai-help" style={{ padding: "0 16px 16px" }}>
+          No {kind}s are open for Read or Operate. The default is Locked.
+        </p>
+      ) : null}
+      {open.length > 0 ? (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>{stack ? "Stack" : "Container"}</th>
+                <th>Environment</th>
+                <th>Access</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {open.map((row) => {
+                const path = policyPath(row);
+                const href = `/e/${row.endpoint.id}/${kind}s/${encodeURIComponent(row.id)}${stack ? "?tab=stack" : ""}`;
+                const label = `Lock ${kind} ${row.name} on ${row.endpoint.name}`;
+                return (
+                  <tr key={path}>
+                    <td className="name-cell cell-name" title={row.name}>
+                      <Link className="name-link" href={href} translate="no">{row.name}</Link>
+                    </td>
+                    <td className="cell-secondary">{row.endpoint.name}</td>
+                    <td className="cell-status">{capabilityLabel(row.state)}</td>
+                    <td className="cell-action">
+                      <button
+                        className="btn"
+                        type="button"
+                        disabled={Boolean(locking)}
+                        title={label}
+                        aria-label={label}
+                        onClick={() => void lock(row)}
+                      >
+                        {locking === path ? "Locking…" : "Lock"}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </section>
+  );
+}
 
 function copyWithSelection(text: string): boolean {
   const area = document.createElement("textarea");

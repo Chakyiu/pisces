@@ -10,7 +10,7 @@ import { Dialog, Empty, ErrorState, Icon, Loading } from "../../../../components
 import { AiAccessTabs } from "../../../../components/ai-access-tabs";
 import { PageFrame, useConsole } from "../../../../components/shell";
 
-const STACK_ACTIONS = new Set(["stack-create", "stack-update"]);
+const COMPOSE_ACTIONS = new Set(["stack-create", "stack-update"]);
 const FILTERS = [
   { value: "pending", label: "Pending" },
   { value: "all", label: "All" },
@@ -106,8 +106,8 @@ function ProposalScreen({ refreshRef }: { refreshRef: { current: () => void } })
           ) : filter === "all" ? (
             <Empty
               title="No proposals yet."
-              body="An agent with Operate access on a container proposes changes here, and nothing runs until you confirm it."
-              action={{ label: "See containers", href: endpoints[0] ? `/e/${endpoints[0].id}/containers` : "/home" }}
+              body="Agents with Operate access can propose container and stack changes here. Nothing runs until you confirm."
+              action={{ label: "See AI access", href: "/ai-access" }}
             />
           ) : (
             <Empty
@@ -136,7 +136,7 @@ function ProposalScreen({ refreshRef }: { refreshRef: { current: () => void } })
                     <td className="cell-name">
                       <strong>{target(item)}</strong>
                       <span className="cell-2">
-                        {item.project ? `${environmentName(item.endpointId)} · ${item.project}` : environmentName(item.endpointId)}
+                        {item.containerName && item.project ? `${environmentName(item.endpointId)} · ${item.project}` : environmentName(item.endpointId)}
                       </span>
                     </td>
                     <td className="mono cell-secondary">{actionLabel(item.action)}</td>
@@ -191,6 +191,7 @@ function actionLabel(action: string): string {
     case "stack-start": return "Start stack";
     case "stack-stop": return "Stop stack";
     case "stack-restart": return "Restart stack";
+    case "stack-delete": return "Delete stack";
     default: return action;
   }
 }
@@ -226,7 +227,8 @@ function ReviewDialog({
   const [diff, setDiff] = useState<DiffLine[] | null>(null);
   const [diffError, setDiffError] = useState("");
   const decided = proposal.status !== "pending";
-  const stack = STACK_ACTIONS.has(proposal.action);
+  const compose = COMPOSE_ACTIONS.has(proposal.action);
+  const deletingStack = proposal.action === "stack-delete";
   const payload = (proposal.payload ?? {}) as { project?: string; compose?: string; name?: unknown };
   const project = proposal.project ?? payload.project ?? "";
   const environment = endpoints.find((endpoint) => endpoint.id === proposal.endpointId)?.name ?? proposal.endpointId;
@@ -239,9 +241,15 @@ function ReviewDialog({
   const effect = duplicateEffect(proposal.containerName, proposal.containerId, payload.name);
   const rows =
     proposal.action === "duplicate" ? [{ label: "Source container", value: source }, ...fields] : fields;
+  const fieldRows = rows.map((field) => (
+    <div className="fact" key={field.label}>
+      <span>{field.label}</span>
+      <strong className="mono" style={{ whiteSpace: "pre-wrap" }}>{field.value}</strong>
+    </div>
+  ));
 
   useEffect(() => {
-    if (!stack) return;
+    if (!compose) return;
     if (!payload.compose) {
       setDiff([]);
       return;
@@ -261,14 +269,14 @@ function ReviewDialog({
     }
     void loadDiff();
     return () => { live = false; };
-  }, [proposal.endpointId, project, payload.compose, stack]);
+  }, [proposal.endpointId, project, payload.compose, compose]);
 
   async function decide(kind: "confirm" | "reject") {
     setBusy(kind);
     try {
       await api(`/api/proposals/${encodeURIComponent(proposal.id)}/${kind}`, {
         method: "POST",
-        timeoutMs: stack && kind === "confirm" ? 310_000 : undefined,
+        timeoutMs: proposal.action.startsWith("stack-") && kind === "confirm" ? 310_000 : undefined,
       });
       await onDecided("");
     } catch (err) {
@@ -284,7 +292,7 @@ function ReviewDialog({
   }
 
   const verb = proposal.action.replace(/^stack-/, "");
-  const diffLoading = stack && diff === null && !diffError;
+  const diffLoading = compose && diff === null && !diffError;
 
   return (
     <Dialog
@@ -294,26 +302,21 @@ function ReviewDialog({
     >
         <div className="facts">
           <div className="fact"><span>Target</span><strong>{name} <span className="cell-2">{environment}</span></strong></div>
-          <div className="fact"><span>Action</span><strong>{actionLabel(proposal.action)}</strong></div>
+          {deletingStack ? fieldRows : (
+            <div className="fact"><span>Action</span><strong>{actionLabel(proposal.action)}</strong></div>
+          )}
           <div className="fact"><span>Requested</span><strong className="mono">{atTime(proposal.createdAt)}</strong></div>
           <div className="fact"><span>Expires</span><strong className="mono">{left(proposal.expiresAt)}</strong></div>
           <div className="fact"><span>Requested by</span><strong className="mono">{proposal.credentialId ?? "agent credential"}</strong></div>
           <div className="fact"><span>Proposal ID</span><strong className="mono">{proposal.id}</strong></div>
         </div>
-        {rows.length > 0 ? (
+        {!deletingStack && rows.length > 0 ? (
           <>
             <h3>What will run</h3>
-            <div className="facts">
-              {rows.map((field) => (
-                <div className="fact" key={field.label}>
-                  <span>{field.label}</span>
-                  <strong className="mono" style={{ whiteSpace: "pre-wrap" }}>{field.value}</strong>
-                </div>
-              ))}
-            </div>
+            <div className="facts">{fieldRows}</div>
           </>
         ) : null}
-        {stack ? (
+        {compose ? (
           <>
             <h3>Compose changes</h3>
             {diffError ? <p className="ai-help">{diffError}</p> : null}
@@ -345,7 +348,7 @@ function ReviewDialog({
                 : ""}
           </p>
         ) : null}
-        {proposal.action === "recreate" && !stack ? (
+        {proposal.action === "recreate" ? (
           <p className="ai-help">
             Pisces stops the container, starts a replacement from its current configuration under the
             same name, and removes the original only once the replacement is running.
@@ -357,6 +360,11 @@ function ReviewDialog({
               ? "This proposal expired before it was decided. Nothing ran. The agent must propose again."
               : `${actionLabel(proposal.action)} was ${proposal.status} by ${proposal.decidedBy ?? "the operator"} at ${atTime(proposal.decidedAt)}. Nothing else will run from it.`}
             {proposal.message ? ` ${proposal.message}` : ""}
+          </p>
+        ) : deletingStack ? (
+          <p>
+            Confirming deletes {name} as {username || "the operator"} if the stack still allows Operate.
+            If you reject the proposal or it expires, the stack stays in place.
           </p>
         ) : (
           <p>
@@ -371,11 +379,11 @@ function ReviewDialog({
           ) : (
             <>
               <button className="btn" data-focus="first" type="button" onClick={onClose}>Cancel</button>
-              <button className="btn danger" type="button" disabled={Boolean(busy)} onClick={() => void decide("reject")}>
+              <button className={deletingStack ? "btn" : "btn danger"} type="button" disabled={Boolean(busy)} onClick={() => void decide("reject")}>
                 {busy === "reject" ? "Rejecting…" : "Reject"}
               </button>
-              <button className="btn primary" type="button" disabled={Boolean(busy) || diffLoading} title={diffLoading ? "Waiting for the compose diff" : undefined} onClick={() => void decide("confirm")}>
-                {busy === "confirm" ? "Confirming…" : `Confirm ${actionLabel(proposal.action).toLowerCase()}`}
+              <button className={deletingStack ? "btn danger" : "btn primary"} type="button" disabled={Boolean(busy) || diffLoading} title={diffLoading ? "Waiting for the compose diff" : undefined} onClick={() => void decide("confirm")}>
+                {busy === "confirm" ? "Confirming…" : deletingStack ? "Confirm deletion" : `Confirm ${actionLabel(proposal.action).toLowerCase()}`}
               </button>
             </>
           )}

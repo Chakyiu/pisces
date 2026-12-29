@@ -43,20 +43,25 @@ Images live on **GitHub Container Registry** at `ghcr.io/chakyiu/pisces` (not `g
 
 ## AI access
 
-The AI access screens issue an agent credential and set a policy for each container. The
-browser session remains unrestricted by these policies.
+The AI access screens issue an agent credential and set a policy for each container and each
+Compose stack. The browser session remains unrestricted by these policies.
 
 Pisces can hold multiple agent credentials at once. Every new credential expires 365 days after
 it is issued and carries one capability — Locked, Read, or Operate. Two credentials can therefore
 have different capabilities at the same time; the presenting credential's capability and the
-container policy both have to allow an action. Idle expiry is separate and stops the credential
+container or stack policy both have to allow an action. Idle expiry is separate and stops the credential
 after a stretch with no successful use (7 days by default; 0 disables it). Pisces shows the
 secret only when issued and stores a verifier, not the secret. Store the credential in the agent's
 own configuration, not in a container environment variable, Docker label, or shared log. Revoking
 one credential immediately stops its agent API calls without changing other credentials, container
-policies, or the browser session. A credential file written before per-token capabilities keeps
+or stack policies, or the browser session. A credential file written before per-token capabilities keeps
 its expiry already stored on it and is migrated once: the old lifetime-derived mode is copied onto
 the token, then that system rule is no longer consulted.
+
+The overview lists containers and stacks that are open for Read or Operate. Each row links to that
+resource and can lock it back to Locked. Stack and container policies are independent: a stack
+policy does not change the policies of its containers, and container tools stay available for
+containers that belong to a stack.
 
 Each container has one of three policies:
 
@@ -64,17 +69,36 @@ Each container has one of three policies:
 | --- | --- |
 | **Locked** (default) | One list row with the container name, state, image, and ports. No logs, details, or actions. |
 | **Read** | Logs and non-secret details. Environment values, label values, mount paths, and the console are hidden; the agent cannot change anything. |
-| **Operate** | Read access plus requests for start, stop, restart, settings, duplicate, recreate, and stack apply. These actions are proposals; the agent does not call Docker to apply them. |
+| **Operate** | Read access plus requests for start, stop, restart, settings, duplicate, and recreate. These actions are proposals; the agent does not call Docker to apply them. |
+
+Each stack has one of three policies:
+
+| Policy | Agent access |
+| --- | --- |
+| **Locked** (default) | The stack is hidden. The agent cannot list or inspect it. |
+| **Read** | Inspect redacted stack details. Environment values, label values, mount sources, compose secrets, and `stack.env` values stay hidden; container destinations such as `/data` can remain visible. The agent cannot change anything. |
+| **Operate** | Read access plus requests to start, stop, restart, update, or delete the stack. These actions are proposals; the agent does not call Docker to apply them. |
+
+A Locked token can list endpoints and container rows only, and cannot read stacks. A Read token
+can list and inspect stacks whose policy allows Read or Operate, and cannot create proposals. An
+Operate token can queue stack proposals only when the stack policy is Operate. Creating a stack
+needs an Operate token. A stack that does not exist yet has no stack policy; after the operator
+confirms, the new stack defaults to Locked.
 
 An operator reviews proposals in the browser and confirms or rejects them. Proposals expire after
-one hour and can be decided only once. For stack proposals, Pisces re-checks services and mounts
-when the operator confirms. Agent responses omit environment values, label values, mount sources,
-and volume mountpoints in every policy state.
+one hour and can be decided only once. For stack create and update, Pisces re-checks services and
+mounts when the operator confirms. Confirming a stack-delete proposal re-checks Operate and any
+forced lock, then removes the stack the same way the browser delete does and forgets the stack
+policy. Rejecting the proposal or letting it expire leaves the stack in place. Agent responses
+omit environment values, label values, mount sources, volume mountpoints, compose secrets, and
+`stack.env` values in every policy state. A Compose-only stack update keeps the existing
+`stack.env`. MCP does not accept `stack.env` values.
 
 Pisces forces a container to Locked when it has high-risk host access, including a Docker socket
 or named pipe, the host root, or the Pisces data directory. Other forced-lock conditions include
 privileged mode, host PID/network/IPC namespaces, attached host devices, or disabled security
-profiles. Read and Operate cannot be selected while a forced lock applies.
+profiles. A stack with any such service is forced to Locked as well. Read and Operate cannot be
+selected while a forced lock applies.
 
 ### MCP for agents
 
@@ -82,12 +106,19 @@ Two stdio MCP servers ship in this repo. Pick the path that matches how the agen
 
 | Server | Path | Use when |
 | --- | --- | --- |
-| **Pisces AI** | `skills/pisces/server.mjs` | The agent should use the **agent credential**, respect per-container policies, and queue **proposals** for operator approval. |
+| **Pisces AI** | `skills/pisces/server.mjs` | The agent should use the **agent credential**, respect container and stack policies, and queue **proposals** for operator approval. |
 | **Docker engine** | `skills/docker/server.mjs` | The agent should talk to the **local Docker HTTP API** directly (no Pisces login, no proposal queue). |
 
-Wire the Pisces AI server with `PISCES_AGENT_CREDENTIAL` set to the `pisces_agent_…` secret from
-**AI access**. See `skills/pisces/SKILL.md` for the full tool list and an example `.cursor/mcp.json`
-snippet.
+The Pisces AI server keeps the six container tools `pisces_container_list`, `pisces_container_get`,
+`pisces_container_logs`, `pisces_container_start`, `pisces_container_stop`, and
+`pisces_container_restart`, including for containers that belong to a stack. It also exposes eight
+stack tools: `pisces_stack_list`, `pisces_stack_get`, `pisces_stack_create`, `pisces_stack_update`,
+`pisces_stack_start`, `pisces_stack_stop`, `pisces_stack_restart`, and `pisces_stack_delete`.
+This server does not ship container create, update, or delete tools. Mutations
+return a proposal; Docker does not change until an operator confirms. Wire it with `PISCES_AGENT_CREDENTIAL`
+set to the `pisces_agent_…` secret from **AI access**. See `skills/pisces/SKILL.md` for the full
+tool list and an example `.cursor/mcp.json` snippet. The Docker engine server is unchanged and
+still talks to the daemon directly.
 
 ## Layout
 

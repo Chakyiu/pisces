@@ -9,6 +9,7 @@ import { noteClient, openAudit, writeToolAudit } from "../mcp-audit.mjs";
 const DEFAULT_BASE = "http://127.0.0.1:8787";
 const AGENT_PREFIX = "pisces_agent_";
 const MAX_TEXT = 48 * 1024;
+const PROJECT_NAME = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const SUPPORTED_PROTOCOLS = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
 const endpointProp = {
@@ -20,6 +21,31 @@ const containerProp = {
   type: "string",
   description: "Container name or id.",
 };
+
+const projectProp = {
+  type: "string",
+  description: "Compose project name. The name new is reserved.",
+  pattern: PROJECT_NAME.source,
+};
+
+const composeProp = {
+  type: "string",
+  description: "Complete Compose YAML. Omit secrets and do not copy redacted values into an update.",
+};
+
+const repullProp = {
+  type: "boolean",
+  description: "Request a fresh image pull when the operator confirms. Defaults to false.",
+};
+
+function stackSchema(properties = {}, required = []) {
+  return {
+    type: "object",
+    properties: { endpointId: endpointProp, project: projectProp, ...properties },
+    required: ["endpointId", "project", ...required],
+    additionalProperties: false,
+  };
+}
 
 export const TOOLS = [
   {
@@ -114,6 +140,55 @@ export const TOOLS = [
       properties: { endpointId: endpointProp, containerId: containerProp },
       required: ["endpointId", "containerId"],
     },
+  },
+  {
+    name: "pisces_stack_list",
+    description: "List Compose stacks that the agent can read on a Docker endpoint.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        endpointId: endpointProp,
+        q: { type: "string", description: "Optional project name filter." },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Page size. Defaults to 50." },
+        cursor: { type: "string", description: "nextCursor from the previous page." },
+      },
+      required: ["endpointId"],
+    },
+  },
+  {
+    name: "pisces_stack_get",
+    description: "Inspect one Compose stack with secrets and mount sources redacted.",
+    inputSchema: stackSchema(),
+  },
+  {
+    name: "pisces_stack_create",
+    description: "Propose creating a new Compose stack for operator confirmation.",
+    inputSchema: stackSchema({ compose: composeProp }, ["compose"]),
+  },
+  {
+    name: "pisces_stack_update",
+    description: "Propose replacing a stack's Compose definition for operator confirmation.",
+    inputSchema: stackSchema({ compose: composeProp, repull: repullProp }, ["compose"]),
+  },
+  {
+    name: "pisces_stack_start",
+    description: "Propose starting a stack for operator confirmation.",
+    inputSchema: stackSchema(),
+  },
+  {
+    name: "pisces_stack_stop",
+    description: "Propose stopping a stack for operator confirmation.",
+    inputSchema: stackSchema(),
+  },
+  {
+    name: "pisces_stack_restart",
+    description: "Propose restarting a stack for operator confirmation.",
+    inputSchema: stackSchema({ repull: repullProp }),
+  },
+  {
+    name: "pisces_stack_delete",
+    description: "Propose deleting a stack and its containers for operator confirmation.",
+    inputSchema: stackSchema(),
   },
 ];
 
@@ -252,6 +327,60 @@ export function makeClient(baseUrl, token) {
   return (spec) => piscesRequest(baseUrl, token, spec);
 }
 
+function proposalResult(proposal, action) {
+  return {
+    proposalId: proposal?.id ?? null,
+    status: proposal?.status ?? "pending",
+    action: proposal?.action ?? action,
+    expiresAt: proposal?.expiresAt ?? null,
+    message:
+      "Queued for operator confirmation in Pisces. The change does not run until they approve.",
+  };
+}
+
+async function dispatchStack(request, name, args) {
+  const endpointId = assertSegment(args.endpointId, "endpointId");
+  const stacks = `/api/endpoints/${encodeURIComponent(endpointId)}/stacks`;
+  if (name === "pisces_stack_list") {
+    const query = { limit: limitCount(args.limit), q: args.q ?? "", cursor: args.cursor ?? "" };
+    return await request({ method: "GET", path: stacks, query });
+  }
+  const project = assertSegment(args.project, "project");
+  if (project === "new" || !PROJECT_NAME.test(project)) {
+    throw new Error("project is not valid");
+  }
+  const path = `${stacks}/${encodeURIComponent(project)}`;
+  if (name === "pisces_stack_get") return await request({ method: "GET", path });
+
+  const action = name.slice("pisces_stack_".length);
+  if (args.repull !== undefined && typeof args.repull !== "boolean") {
+    throw new Error("repull must be a boolean");
+  }
+  let spec;
+  if (action === "create" || action === "update") {
+    if (typeof args.compose !== "string" || !args.compose.trim()) {
+      throw new Error("compose is required");
+    }
+    if (Buffer.byteLength(args.compose) > 1_048_576) {
+      throw new Error("compose must be at most 1 MB");
+    }
+    if (args.env !== undefined) throw new Error("Stack proposals cannot set stack.env values");
+    const json = { project, compose: args.compose };
+    if (action === "update" && args.repull !== undefined) json.repull = args.repull;
+    spec = action === "create" ? { method: "POST", path: stacks, json } : { method: "PUT", path, json };
+  } else if (action === "delete") {
+    spec = { method: "DELETE", path };
+  } else {
+    spec = { method: "POST", path: `${path}/${action}` };
+    if (action === "restart" && args.repull !== undefined) spec.json = { repull: args.repull };
+  }
+  const proposal = await request(spec);
+  if (!proposal?.id || proposal.status !== "pending") {
+    throw new Error("Pisces did not return a pending stack proposal");
+  }
+  return proposalResult(proposal, `stack-${action}`);
+}
+
 export async function dispatch(request, name, args = {}) {
   switch (name) {
     case "pisces_health":
@@ -306,18 +435,32 @@ export async function dispatch(request, name, args = {}) {
         method: "POST",
         path: `/api/endpoints/${encodeURIComponent(endpointId)}/containers/${encodeURIComponent(containerId)}/${action}`,
       });
-      return {
-        proposalId: proposal?.id ?? null,
-        status: proposal?.status ?? "pending",
-        action: proposal?.action ?? action,
-        expiresAt: proposal?.expiresAt ?? null,
-        message:
-          "Queued for operator confirmation in Pisces. The change does not run until they approve.",
-      };
+      return proposalResult(proposal, action);
     }
+    case "pisces_stack_list":
+    case "pisces_stack_get":
+    case "pisces_stack_create":
+    case "pisces_stack_update":
+    case "pisces_stack_start":
+    case "pisces_stack_stop":
+    case "pisces_stack_restart":
+    case "pisces_stack_delete":
+      return await dispatchStack(request, name, args);
     default:
       throw new Error(`Unknown tool ${name}`);
   }
+}
+
+// Compose bodies and API errors can include credentials. Only audit validated
+// identifiers and flags, even for invalid or rejected stack requests.
+function stackAuditArgs(args) {
+  const out = {};
+  if (typeof args.endpointId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(args.endpointId)) {
+    out.endpointId = args.endpointId;
+  }
+  if (typeof args.project === "string" && PROJECT_NAME.test(args.project)) out.project = args.project;
+  if (typeof args.repull === "boolean") out.repull = args.repull;
+  return out;
 }
 
 export async function handleRpc(message, request, audit = null) {
@@ -360,10 +503,12 @@ export async function handleRpc(message, request, audit = null) {
       writeToolAudit(audit, { tool: "", args: toolArgs, startedAtMs, outcome: "error", error: message });
       return toolError(id, message);
     }
+    const stackTool = name.startsWith("pisces_stack_");
+    const auditArgs = stackTool ? stackAuditArgs(toolArgs) : toolArgs;
     try {
       const value = await dispatch(request, name, toolArgs);
       const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-      writeToolAudit(audit, { tool: name, args: toolArgs, startedAtMs, outcome: "ok", error: null });
+      writeToolAudit(audit, { tool: name, args: auditArgs, startedAtMs, outcome: "ok", error: null });
       return {
         jsonrpc: "2.0",
         id,
@@ -371,7 +516,8 @@ export async function handleRpc(message, request, audit = null) {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      writeToolAudit(audit, { tool: name, args: toolArgs, startedAtMs, outcome: "error", error: message });
+      const error = stackTool ? (message.match(/^Pisces API \d{3}/)?.[0] ?? "Stack request failed") : message;
+      writeToolAudit(audit, { tool: name, args: auditArgs, startedAtMs, outcome: "error", error });
       return toolError(id, message);
     }
   }
