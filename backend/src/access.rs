@@ -1019,12 +1019,15 @@ fn is_host_root(source: &str) -> bool {
     }
 }
 
-fn is_data_source(source: &str, data_dir: &str) -> bool {
-    under_dir(source, data_dir) || under_dir(source, "/data")
+fn is_data_source(source: &str, data_dir: &Path, resolved: &str) -> bool {
+    // The engine may report the configured path or its symlink-resolved form.
+    under_dir(source, resolved)
+        || under_dir(source, &data_dir.to_string_lossy())
+        || under_dir(source, "/data")
 }
 
 pub fn forced_lock(data_dir: &Path, live: &LiveAccess) -> ForcedLock {
-    let data_dir = canonical_dir(data_dir);
+    let resolved = canonical_dir(data_dir);
     for source in &live.mount_sources {
         if is_socket_source(source) {
             return ForcedLock {
@@ -1044,7 +1047,7 @@ pub fn forced_lock(data_dir: &Path, live: &LiveAccess) -> ForcedLock {
         }
     }
     for source in &live.mount_sources {
-        if is_data_source(source, &data_dir) {
+        if is_data_source(source, data_dir, &resolved) {
             return ForcedLock {
                 locked: true,
                 reason: "this container mounts the Pisces data directory".into(),
@@ -1235,7 +1238,7 @@ pub fn refusal(
     mutation: &Mutation,
     reachable: &dyn Fn(&str) -> State,
 ) -> Option<String> {
-    let data_dir = canonical_dir(data_dir);
+    let resolved = canonical_dir(data_dir);
     for mount in &mutation.mounts {
         let socket = is_socket_source(&mount.source);
         if socket {
@@ -1244,7 +1247,7 @@ pub fn refusal(
         if is_host_root(&mount.source) {
             return Some("The agent may not mount the host root.".into());
         }
-        if is_data_source(&mount.source, &data_dir) {
+        if is_data_source(&mount.source, data_dir, &resolved) {
             return Some("The agent may not mount the Pisces data directory.".into());
         }
         if mount.mount_type == "volume" && mount.source == "pisces-data" {
@@ -1318,71 +1321,73 @@ pub fn refusal(
 
 // --- Redaction ----------------------------------------------------------
 
-fn redact_compose_section(lines: &mut [String], start: usize, indent: usize, section: &str) {
-    for line in lines.iter_mut().skip(start + 1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let current_indent = line.len() - line.trim_start().len();
-        if current_indent <= indent {
-            break;
-        }
-        let list_item = trimmed.strip_prefix("- ");
-        let body = list_item.unwrap_or(trimmed);
-        let indent_text = &line[..current_indent];
-        let item_prefix = if list_item.is_some() { "- " } else { "" };
-        match section {
-            "environment" | "labels" => {
-                let key = body
-                    .split_once('=')
-                    .map(|(key, _)| key)
-                    .or_else(|| body.split_once(':').map(|(key, _)| key));
-                if let Some(key) = key {
-                    let key = key.trim_end_matches(':').trim();
-                    *line = format!("{indent_text}{item_prefix}{key}:");
-                }
-            }
-            "volumes" => {
-                if body == "source:" || body == "device:" {
-                    *line = format!("{indent_text}{body} <redacted>");
-                } else if let Some(value) = body.strip_prefix("source:") {
-                    let _ = value;
-                    *line = format!("{indent_text}source: <redacted>");
-                } else if let Some(value) = body.strip_prefix("device:") {
-                    let _ = value;
-                    *line = format!("{indent_text}device: <redacted>");
-                } else if list_item.is_some() && body.contains(':') {
-                    let mut parts = body.splitn(3, ':');
-                    let source = parts.next().unwrap_or("");
-                    let rest: Vec<&str> = parts.collect();
-                    if is_socket_source(source) {
-                        *line = format!("{indent_text}- <redacted>");
-                    } else {
-                        *line = format!("{indent_text}- <redacted>:{}", rest.join(":"));
+/// Parse YAML so flow collections, multiline values and aliases get the same
+/// redaction as block-style Compose. Never fall back to the original on error.
+pub fn redact_compose(compose: &str) -> String {
+    use serde_yaml::Value;
+
+    fn redact(value: &mut Value) {
+        match value {
+            Value::Mapping(map) => {
+                for (key, item) in map {
+                    match key.as_str().unwrap_or_default() {
+                        "environment" | "labels" => match item {
+                            Value::Mapping(entries) => {
+                                for value in entries.values_mut() {
+                                    *value = Value::Null;
+                                }
+                            }
+                            Value::Sequence(entries) => {
+                                for entry in entries {
+                                    *entry = match entry.as_str() {
+                                        Some(line) => Value::String(
+                                            line.split('=').next().unwrap_or_default().into(),
+                                        ),
+                                        None => Value::Null,
+                                    };
+                                }
+                            }
+                            _ => *item = Value::Null,
+                        },
+                        "volumes" => {
+                            if let Value::Sequence(mounts) = item {
+                                for mount in mounts {
+                                    let target = match mount {
+                                        Value::String(spec) => spec
+                                            .rsplit_once(":/")
+                                            .filter(|(source, _)| !is_socket_source(source))
+                                            .map(|(_, target)| format!("<redacted>:/{target}")),
+                                        Value::Mapping(map) => map
+                                            .get("target")
+                                            .and_then(Value::as_str)
+                                            .map(|target| format!("<redacted>:{target}")),
+                                        _ => None,
+                                    };
+                                    *mount = Value::String(
+                                        target.unwrap_or_else(|| "<redacted>".into()),
+                                    );
+                                }
+                            } else {
+                                *item = Value::Null;
+                            }
+                        }
+                        "secrets" | "configs" => *item = Value::Null,
+                        name if name.starts_with("x-") => *item = Value::Null,
+                        _ => redact(item),
                     }
                 }
             }
+            Value::Sequence(items) => items.iter_mut().for_each(redact),
+            Value::Tagged(tag) => redact(&mut tag.value),
             _ => {}
         }
     }
-}
 
-/// Remove environment values, label values and mount sources from a Compose body.
-pub fn redact_compose(compose: &str) -> String {
-    let mut lines: Vec<String> = compose.lines().map(ToString::to_string).collect();
-    let wanted = ["environment", "labels", "volumes"];
-    let mut index = 0;
-    while index < lines.len() {
-        let trimmed = lines[index].trim().to_string();
-        let name = trimmed.strip_suffix(':').unwrap_or("");
-        if wanted.contains(&name) {
-            let indent = lines[index].len() - lines[index].trim_start().len();
-            redact_compose_section(&mut lines, index, indent, name);
-        }
-        index += 1;
-    }
-    lines.join("\n")
+    let Ok(mut document) = serde_yaml::from_str::<Value>(compose) else {
+        return "<redacted>".into();
+    };
+    redact(&mut document);
+    serde_yaml::to_string(&document).unwrap_or_else(|_| "<redacted>".into())
 }
 
 pub fn redact_detail(detail: &mut ContainerDetail) {
@@ -1759,7 +1764,7 @@ pub fn agent_route(method: &str, path: &str) -> RouteAccess {
         ("POST", ["endpoints", _, "containers", _, "recreate"]) => RouteAccess::Mutate,
         ("PUT", ["endpoints", _, "containers", _, "settings"]) => RouteAccess::Mutate,
         ("POST", ["endpoints", _, "stacks"]) => RouteAccess::Mutate,
-        ("PUT", ["endpoints", _, "stacks", _]) => RouteAccess::Mutate,
+        ("PUT" | "DELETE", ["endpoints", _, "stacks", _]) => RouteAccess::Mutate,
         ("POST", ["endpoints", _, "stacks", _, "start"]) => RouteAccess::Mutate,
         ("POST", ["endpoints", _, "stacks", _, "stop"]) => RouteAccess::Mutate,
         ("POST", ["endpoints", _, "stacks", _, "restart"]) => RouteAccess::Mutate,
@@ -1934,6 +1939,25 @@ mod tests {
         assert_eq!(access_tier(&read_record), AccessTier::Read);
         assert_eq!(access_tier(&locked_record), AccessTier::Locked);
         assert_eq!(load_credentials(&dir).len(), 3);
+
+        let stack = "/api/endpoints/e1/stacks/web";
+        for path in ["/api/endpoints/e1/stacks", stack] {
+            assert!(agent_call_block("GET", path, &operate_record).is_none());
+            assert!(agent_call_block("GET", path, &read_record).is_none());
+            assert_eq!(
+                agent_call_block("GET", path, &locked_record),
+                Some(LOCKED_CAPABILITY_DENY)
+            );
+        }
+        assert!(agent_call_block("DELETE", stack, &operate_record).is_none());
+        assert_eq!(
+            agent_call_block("DELETE", stack, &read_record),
+            Some(READ_CAPABILITY_DENY)
+        );
+        assert_eq!(
+            agent_call_block("DELETE", stack, &locked_record),
+            Some(LOCKED_CAPABILITY_DENY)
+        );
 
         let mutate = "/api/endpoints/e1/containers/c1/restart";
         assert!(agent_call_block("POST", mutate, &operate_record).is_none());
@@ -2709,6 +2733,7 @@ mod tests {
                 RouteAccess::Read,
             ),
             ("GET", "/api/endpoints/e1/stacks", RouteAccess::Read),
+            ("GET", "/api/endpoints/e1/stacks/web", RouteAccess::Read),
             (
                 "POST",
                 "/api/endpoints/e1/containers/c1/start",
@@ -2736,7 +2761,12 @@ mod tests {
                 "/api/endpoints/e1/stacks/web/restart",
                 RouteAccess::Mutate,
             ),
-            ("DELETE", "/api/endpoints/e1/stacks/web", RouteAccess::Deny),
+            (
+                "DELETE",
+                "/api/endpoints/e1/stacks/web",
+                RouteAccess::Mutate,
+            ),
+            ("DELETE", "/api/endpoints/e1/stacks", RouteAccess::Deny),
             (
                 "GET",
                 "/api/endpoints/e1/containers/c1/console",
@@ -2755,6 +2785,9 @@ mod tests {
             ("POST", "/api/proposals/abc/confirm", RouteAccess::Deny),
             ("GET", "/api/agent/credential", RouteAccess::Deny),
             ("GET", "/api/ai-access/e1/c1", RouteAccess::Deny),
+            ("GET", "/api/ai-access/stacks/e1", RouteAccess::Deny),
+            ("GET", "/api/ai-access/stacks/e1/web", RouteAccess::Deny),
+            ("PUT", "/api/ai-access/stacks/e1/web", RouteAccess::Deny),
             ("POST", "/api/endpoints", RouteAccess::Deny),
         ] {
             assert_eq!(agent_route(method, path), expected, "{method} {path}");

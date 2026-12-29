@@ -171,8 +171,8 @@ function AiAccessControl({
         </div>
         <p className="ai-help">{current.help}</p>
         <p className="ai-help">
-          This policy is the {noun} ceiling. The agent token presenting the request must carry
-          at least the same capability, so a Read token cannot use an Operate {noun} grant.
+          Both the token and this {noun} policy must allow the action. A Read token can only
+          read, even when this policy allows Operate.
         </p>
         <p className="ai-help">Your browser session is unrestricted in every state.</p>
         {value.forcedLocked ? (
@@ -215,7 +215,7 @@ export function ContainerAiAccess({
       copy={{
         locked: "Default. The agent sees one list row — name, state, image, ports. No logs, no details, no actions.",
         read: "The agent can read logs and non-secret details. Environment values, label values, mount paths, and the console stay hidden, and it cannot change anything.",
-        operate: "Everything in Read, plus start, stop, restart, settings, duplicate, recreate, and stack apply as proposals you confirm. The agent never calls Docker itself.",
+        operate: "Everything in Read, plus start, stop, restart, settings, duplicate, and recreate as proposals you confirm. The agent never calls Docker itself.",
         forced: "A container that mounts the Docker socket, the Docker named pipe, host /, or the Pisces data directory can take over this machine, so Read and Operate are not offered.",
       }}
     />
@@ -235,9 +235,9 @@ export function StackAiAccess({
       noun="stack"
       targetName={project}
       copy={{
-        locked: "Default. The agent cannot see this stack or any of its content, and it cannot act on it.",
-        read: "The agent can inspect non-secret stack details. Environment values, label values, mount paths, and stack.env values stay hidden, and it cannot change anything.",
-        operate: "Everything in Read, plus start, stop, restart, and stack apply as proposals you confirm. The agent cannot delete the stack.",
+        locked: "Default. The agent cannot see or act on this stack. Each container keeps its own access policy.",
+        read: "The agent can inspect the stack but cannot change it. Environment values, label values, mount sources, Compose secrets, and stack.env values stay hidden.",
+        operate: "Everything in Read, plus proposals to start, stop, restart, update, or delete this stack. Nothing runs until you confirm.",
         forced: "A stack with a service that mounts the Docker socket, the Docker named pipe, host /, or the Pisces data directory can take over this machine, so Read and Operate are not offered.",
       }}
     />

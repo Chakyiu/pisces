@@ -511,6 +511,7 @@ pub fn router(state: AppState) -> Router {
             "/api/ai-access/stacks/{id}/{project}",
             get(get_stack_ai_access).put(put_stack_ai_access),
         )
+        .route("/api/ai-access/stacks/{id}", get(list_stack_ai_access))
         .route("/api/ai-access/{id}", get(list_ai_access))
         .route("/api/audit-log", get(list_audit_log))
         .route("/api/notifications", get(list_notifications))
@@ -952,25 +953,33 @@ fn require_stack_access_operate(value: &AccessState) -> Result<(), ApiError> {
 /// A high-risk service force-locks the whole stack, just as it force-locks
 /// that service as a container. Ordinary per-container policies still govern
 /// container-scoped routes; the stack policy governs stack-scoped routes.
-async fn stack_forced_lock(
+async fn stack_access_for(
     state: &AppState,
+    policy: &access::StackPolicyFile,
+    endpoint_id: &str,
     project: &str,
-) -> Result<Option<access::ForcedLock>, ApiError> {
-    let Some(stack) = docker::list_stacks("")
-        .await?
-        .into_iter()
-        .find(|stack| stack.project == project)
-    else {
-        return Ok(None);
-    };
-    for container in stack.containers {
+    containers: &[docker::StackContainerOut],
+) -> Result<AccessState, ApiError> {
+    for container in containers {
         let live = docker::live_access(&container.id).await?;
         let forced = access::forced_lock(&state.data_dir, &live);
         if forced.locked {
-            return Ok(Some(forced));
+            return Ok(AccessState {
+                state: access::State::Locked,
+                forced: true,
+                reason: forced.reason,
+                mount: forced.mount,
+                readable: policy.readable,
+            });
         }
     }
-    Ok(None)
+    Ok(AccessState {
+        state: access::stack_policy_state(policy, endpoint_id, project),
+        forced: false,
+        reason: String::new(),
+        mount: None,
+        readable: policy.readable,
+    })
 }
 
 async fn stack_access(
@@ -978,23 +987,14 @@ async fn stack_access(
     endpoint_id: &str,
     project: &str,
 ) -> Result<AccessState, ApiError> {
+    let containers = docker::list_stacks("")
+        .await?
+        .into_iter()
+        .find(|stack| stack.project == project)
+        .map(|stack| stack.containers)
+        .unwrap_or_default();
     let policy = access::load_stack_policy(&state.data_dir);
-    if let Some(forced) = stack_forced_lock(state, project).await? {
-        return Ok(AccessState {
-            state: access::State::Locked,
-            forced: true,
-            reason: forced.reason,
-            mount: forced.mount,
-            readable: policy.readable,
-        });
-    }
-    Ok(AccessState {
-        state: access::stack_policy_state(&policy, endpoint_id, project),
-        forced: false,
-        reason: String::new(),
-        mount: None,
-        readable: policy.readable,
-    })
+    stack_access_for(state, &policy, endpoint_id, project, &containers).await
 }
 
 async fn require_stack_read(
@@ -1279,6 +1279,47 @@ async fn put_stack_ai_access(
     )
     .map_err(ApiError::daemon)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StackAiAccessItem {
+    project: String,
+    state: &'static str,
+    forced_locked: bool,
+    reason: String,
+    mount: Option<String>,
+}
+
+async fn list_stack_ai_access(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Items<StackAiAccessItem>>, ApiError> {
+    browser_only(&principal)?;
+    let endpoint = require_docker(&state, &id)?;
+    let stacks = stack_views(&state, &endpoint.id, docker::list_stacks("").await?, "");
+    let policy = access::load_stack_policy(&state.data_dir);
+    let mut items = Vec::with_capacity(stacks.len());
+    for stack in stacks {
+        let value = stack_access_for(
+            &state,
+            &policy,
+            &endpoint.id,
+            &stack.project,
+            &stack.containers,
+        )
+        .await?;
+        let out = ai_access_out(value);
+        items.push(StackAiAccessItem {
+            project: stack.project,
+            state: out.state,
+            forced_locked: out.forced_locked,
+            reason: out.reason,
+            mount: out.mount,
+        });
+    }
+    Ok(Json(Items { items }))
 }
 
 #[derive(Serialize)]
@@ -1768,6 +1809,13 @@ async fn execute_proposal(state: &AppState, proposal: &access::Proposal) -> Resu
             refusal_for(state, &mutation, &reachable)?;
             apply_stack_update(state, &endpoint, project, body).await
         }
+        "stack-delete" => {
+            let project = proposal.project.as_deref().unwrap_or_default();
+            stacks::validate_project_name(project)?;
+            let _apply = state.stack_apply.lock(&endpoint.id, project).await;
+            require_stack_operate(state, &endpoint.id, project).await?;
+            apply_stack_delete(state, &endpoint, project).await
+        }
         "stack-start" | "stack-stop" | "stack-restart" => {
             let project = proposal.project.clone().unwrap_or_default();
             stacks::validate_project_name(&project)?;
@@ -1972,9 +2020,17 @@ async fn list_stacks(
     let mut items = stack_views(&state, &endpoint.id, live, &q);
     if principal.is_agent() {
         // Locked means no stack content at all, not even a list row.
+        let policy = access::load_stack_policy(&state.data_dir);
         let mut allowed = Vec::with_capacity(items.len());
         for stack in items {
-            let value = stack_access(&state, &endpoint.id, &stack.project).await?;
+            let value = stack_access_for(
+                &state,
+                &policy,
+                &endpoint.id,
+                &stack.project,
+                &stack.containers,
+            )
+            .await?;
             if value.state.allows_read() {
                 allowed.push(stack);
             }
@@ -2133,7 +2189,7 @@ async fn apply_stack_create(
         return Err(error);
     }
     lock(state)
-        .commit_stack_file(&endpoint.id, &body.project)
+        .commit_stack_file(&endpoint.id, &body.project, true)
         .map_err(ApiError::deploy)?;
     Ok(())
 }
@@ -2303,6 +2359,25 @@ fn unchanged_stack_definition(
         && same_stack_env(stored_env, body.env.as_deref())
 }
 
+fn stack_env_for_update(
+    state: &AppState,
+    endpoint_id: &str,
+    dir: &std::path::Path,
+    body: &StackBody,
+) -> Result<Option<std::path::PathBuf>, ApiError> {
+    if let Some(env) = &body.env {
+        stage_stack_env_from_body(state, endpoint_id, &body.project, env)?;
+    } else {
+        // A Compose-only proposal must use the current file even if an earlier
+        // interrupted edit left a staged environment alongside it.
+        let current = stacks::committed_env_file(dir);
+        if current.is_file() {
+            return Ok(Some(current));
+        }
+    }
+    Ok(stack_env_for_apply(dir))
+}
+
 async fn apply_stack_update(
     state: &AppState,
     endpoint: &Endpoint,
@@ -2338,16 +2413,8 @@ async fn apply_stack_update(
         lock(state)
             .stage_stack_file(&endpoint.id, &project, &body.compose)
             .map_err(ApiError::daemon)?;
-        if body.env.is_some() {
-            stage_stack_env_from_body(
-                state,
-                &endpoint.id,
-                &project,
-                body.env.as_deref().unwrap_or_default(),
-            )?;
-        }
+        let env_file = stack_env_for_update(state, &endpoint.id, &dir, &body)?;
         let candidate = dir.join("compose.yaml.new");
-        let env_file = stack_env_for_apply(&dir);
         if let Err(error) = update_compose_up(
             &project,
             &dir,
@@ -2362,7 +2429,7 @@ async fn apply_stack_update(
             return Err(error);
         }
         lock(state)
-            .commit_stack_file(&endpoint.id, &project)
+            .commit_stack_file(&endpoint.id, &project, body.env.is_some())
             .map_err(ApiError::deploy)?;
         return Ok(());
     }
@@ -2377,15 +2444,7 @@ async fn apply_stack_update(
     lock(state)
         .stage_stack_file(&endpoint.id, &project, &body.compose)
         .map_err(ApiError::daemon)?;
-    if body.env.is_some() {
-        stage_stack_env_from_body(
-            state,
-            &endpoint.id,
-            &project,
-            body.env.as_deref().unwrap_or_default(),
-        )?;
-    }
-    let env_file = stack_env_for_apply(&dir);
+    let env_file = stack_env_for_update(state, &endpoint.id, &dir, &body)?;
     let candidate = dir.join("compose.yaml.new");
     let apply_result = match update_compose_up(
         &project,
@@ -2402,7 +2461,7 @@ async fn apply_stack_update(
             confirm_update_stayed_up(&project, &dir, &candidate, env_file.as_deref()).await
         }
     };
-    if let Err(error) = lock(state).commit_stack_file(&endpoint.id, &project) {
+    if let Err(error) = lock(state).commit_stack_file(&endpoint.id, &project, body.env.is_some()) {
         return Err(ApiError::deploy(error));
     }
     if let Err(error) = apply_result {
@@ -2637,50 +2696,69 @@ async fn stack_action_route(
 
 async fn delete_stack(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path((id, project)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let endpoint = require_docker(&state, &id)?;
     stacks::validate_project_name(&project)?;
+    if principal.is_agent() {
+        require_stack_operate(&state, &endpoint.id, &project).await?;
+        return propose(
+            &state,
+            &principal,
+            access::ProposalRequest {
+                action: "stack-delete".into(),
+                endpoint_id: endpoint.id,
+                container_id: None,
+                container_name: None,
+                project: Some(project),
+                payload: serde_json::json!({ "action": "delete" }),
+            },
+        )
+        .await;
+    }
     let _apply = state.stack_apply.lock(&endpoint.id, &project).await;
-    let managed = lock(&state).stack_exists(&endpoint.id, &project);
-    if managed {
-        let file = lock(&state).stack_file(&endpoint.id, &project);
-        if file.is_some() {
-            let dir = lock(&state)
-                .create_stack_dir(&endpoint.id, &project)
-                .map_err(ApiError::daemon)?;
-            let env_file = stack_env_for_apply(&dir);
-            stacks::down(
-                &project,
-                &dir,
-                &dir.join("compose.yaml"),
-                env_file.as_deref(),
-            )
-            .await?;
-        } else if let Some(stack) = docker::list_stacks("")
-            .await?
-            .into_iter()
-            .find(|stack| stack.project == project)
-        {
-            for container in stack.containers {
-                docker::remove_container(&container.id).await?;
-            }
-        }
-        lock(&state)
-            .remove_stack(&endpoint.id, &project)
+    apply_stack_delete(&state, &endpoint, &project).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Both callers hold the project lock, including during the proposal's policy recheck.
+async fn apply_stack_delete(
+    state: &AppState,
+    endpoint: &Endpoint,
+    project: &str,
+) -> Result<(), ApiError> {
+    let managed = lock(state).stack_exists(&endpoint.id, project);
+    if managed && lock(state).stack_file(&endpoint.id, project).is_some() {
+        let dir = lock(state)
+            .create_stack_dir(&endpoint.id, project)
             .map_err(ApiError::daemon)?;
-    } else {
-        let stack = docker::list_stacks("")
-            .await?
-            .into_iter()
-            .find(|stack| stack.project == project)
-            .ok_or_else(|| ApiError::not_found(format!("{project} was not found.")))?;
+        let env_file = stack_env_for_apply(&dir);
+        stacks::down(
+            project,
+            &dir,
+            &dir.join("compose.yaml"),
+            env_file.as_deref(),
+        )
+        .await?;
+    } else if let Some(stack) = docker::list_stacks("")
+        .await?
+        .into_iter()
+        .find(|stack| stack.project == project)
+    {
         for container in stack.containers {
             docker::remove_container(&container.id).await?;
         }
+    } else if !managed {
+        return Err(ApiError::not_found(format!("{project} was not found.")));
     }
-    access::forget_stack_policy(&state.data_dir, &endpoint.id, &project);
-    Ok(StatusCode::NO_CONTENT)
+    if managed {
+        lock(state)
+            .remove_stack(&endpoint.id, project)
+            .map_err(ApiError::daemon)?;
+    }
+    access::forget_stack_policy(&state.data_dir, &endpoint.id, project);
+    Ok(())
 }
 
 /// The agent never receives environment values, label values or mount sources,
@@ -3880,7 +3958,7 @@ mod console_tests {
                 .stage_stack_env("endpoint-1", "sample", "MODE=prod")
                 .expect("stage env");
             guard
-                .commit_stack_file("endpoint-1", "sample")
+                .commit_stack_file("endpoint-1", "sample", true)
                 .expect("commit stack");
         }
         let result = update_stack(
@@ -3924,6 +4002,342 @@ mod console_tests {
         Principal::Browser {
             username: "operator".to_string(),
         }
+    }
+
+    #[cfg(unix)]
+    async fn stack_test_engine() -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Isolate DOCKER_HOST and the Compose executable from concurrent tests.
+        let Ok(socket) = std::env::var("PISCES_TEST_ENGINE_SOCKET") else {
+            let dir = std::path::PathBuf::from(format!("/tmp/pisces-{}", store::new_id()));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let socket = dir.join("engine.sock");
+            // The fake Compose CLI checks up, ps and down use the saved environment.
+            let cli = dir.join("docker");
+            std::fs::write(
+                &cli,
+                r#"#!/bin/sh
+[ "$1" = compose ] && [ "$8" = --env-file ] && [ "$(/bin/cat "$9")" = "PASSWORD=secret-env" ]
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env("PATH", &dir)
+                .env("PISCES_TEST_ENGINE_SOCKET", &socket)
+                .env("DOCKER_HOST", format!("unix://{}", socket.display()))
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(result.status.success(), "{result:?}");
+            return None;
+        };
+        assert_eq!(
+            std::env::var_os("PATH").unwrap(),
+            std::path::Path::new(&socket).parent().unwrap()
+        );
+        assert_eq!(
+            std::env::var("DOCKER_HOST").unwrap(),
+            format!("unix://{socket}")
+        );
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counter = deletes.clone();
+        let engine = Router::new().fallback(move |req: Request| async move {
+            let path = req.uri().path();
+            match req.method().as_str() {
+                "GET" if path.ends_with("/containers/json") => Json(serde_json::json!([
+                    {"Id":"safe", "Labels":{"com.docker.compose.project":"external"}},
+                    {"Id":"risk", "Labels":{"com.docker.compose.project":"privileged"}}
+                ]))
+                .into_response(),
+                "GET" if path.ends_with("/containers/safe/json") => {
+                    Json(serde_json::json!({})).into_response()
+                }
+                "GET" if path.ends_with("/containers/risk/json") => Json(serde_json::json!({
+                    "HostConfig":{"Privileged":true}
+                }))
+                .into_response(),
+                "DELETE" if path.ends_with("/containers/safe") => {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+        Some(deletes)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_stack_access_and_delete_proposals() {
+        use std::sync::atomic::Ordering;
+        let Some(deletes) = stack_test_engine().await else {
+            return;
+        };
+        let (state, dir) = stack_test_state();
+        let _routes = router(state.clone());
+        let issued =
+            access::issue_credential(&dir, "operator", access::now(), Default::default()).unwrap();
+        let caller = Principal::Agent {
+            credential_id: issued.view.id,
+        };
+        let endpoint = "endpoint-1";
+        let target = |project: &str| Path((endpoint.to_string(), project.to_string()));
+        let set_policy = |project: &str, state| {
+            access::remember_stack_policy(
+                &dir,
+                access::StackPolicyEntry {
+                    endpoint_id: endpoint.into(),
+                    project: project.into(),
+                    state,
+                    updated_at: access::now(),
+                    updated_by: "operator".into(),
+                },
+            )
+            .unwrap();
+        };
+        let request_delete = |project: &str| {
+            delete_stack(
+                State(state.clone()),
+                Extension(caller.clone()),
+                target(project),
+            )
+        };
+        let confirm = |id: &str| {
+            confirm_proposal(
+                State(state.clone()),
+                Extension(browser()),
+                Path(id.into()),
+                same_origin_headers(),
+            )
+        };
+        let managed_exists = || lock(&state).stack_exists(endpoint, "managed");
+        let policy = |project: &str| {
+            access::stack_policy_state(&access::load_stack_policy(&dir), endpoint, project)
+        };
+        let compose = "services:\n  web:\n    image: nginx\n    environment: {PASSWORD: secret-value}\n    labels: [owner=secret-owner]\n    volumes: [./secret-data:/data]\nsecrets:\n  key: {file: secret-file}\n";
+        {
+            let store = lock(&state);
+            store.create_stack_dir(endpoint, "hidden").unwrap();
+            store
+                .stage_stack_file(endpoint, "managed", compose)
+                .unwrap();
+            store
+                .stage_stack_env(endpoint, "managed", "PASSWORD=secret-env")
+                .unwrap();
+            store.commit_stack_file(endpoint, "managed", true).unwrap();
+        }
+        set_policy("external", access::State::Operate);
+        set_policy("privileged", access::State::Operate);
+        set_policy("managed", access::State::Read);
+
+        assert!(list_stack_ai_access(
+            State(state.clone()),
+            Extension(caller.clone()),
+            Path(endpoint.into())
+        )
+        .await
+        .is_err());
+        let Json(overview) = list_stack_ai_access(
+            State(state.clone()),
+            Extension(browser()),
+            Path(endpoint.into()),
+        )
+        .await
+        .unwrap();
+        let rows: Vec<_> = overview
+            .items
+            .iter()
+            .map(|row| (row.project.as_str(), row.state, row.forced_locked))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("external", "operate", false),
+                ("hidden", "locked", false),
+                ("managed", "read", false),
+                ("privileged", "locked", true),
+            ]
+        );
+        let Json(list) = list_stacks(
+            State(state.clone()),
+            Extension(caller.clone()),
+            Path(endpoint.into()),
+            Query(ListQuery {
+                q: None,
+                state: None,
+                limit: None,
+                cursor: None,
+                tail: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list.items
+                .iter()
+                .map(|stack| stack.project.as_str())
+                .collect::<Vec<_>>(),
+            ["external", "managed"]
+        );
+        for project in ["hidden", "privileged", "managed"] {
+            assert_eq!(
+                request_delete(project).await.unwrap_err().status,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(access::load_proposals(&dir).unwrap().is_empty());
+
+        let inspect = |principal, project: &str| {
+            get_stack(State(state.clone()), Extension(principal), target(project))
+        };
+        assert!(inspect(caller.clone(), "hidden").await.is_err());
+        assert!(inspect(caller.clone(), "privileged").await.is_err());
+        let Json(redacted) = inspect(caller.clone(), "managed").await.unwrap();
+        assert!(redacted.compose.as_ref().unwrap().contains("nginx"));
+        assert!(!serde_json::to_string(&redacted)
+            .unwrap()
+            .contains("secret-"));
+        let Json(original) = inspect(browser(), "managed").await.unwrap();
+        assert_eq!(original.compose.as_deref(), Some(compose));
+        assert_eq!(original.env.unwrap()[0].value, "secret-env");
+
+        set_policy("managed", access::State::Operate);
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let response = request_delete("managed").await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let proposal: access::Proposal = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(proposal.action, "stack-delete");
+            assert_eq!(proposal.project.as_deref(), Some("managed"));
+            assert_eq!(proposal.status, access::ProposalStatus::Pending);
+            assert_eq!(proposal.expires_at - proposal.created_at, 3600);
+            ids.push(proposal.id);
+        }
+        assert!(managed_exists());
+        reject_proposal(
+            State(state.clone()),
+            Extension(browser()),
+            Path(ids[0].clone()),
+            same_origin_headers(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            confirm(&ids[0]).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert!(managed_exists());
+        set_policy("managed", access::State::Read);
+        assert_eq!(
+            confirm(&ids[1]).await.unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
+        assert!(managed_exists());
+        set_policy("managed", access::State::Operate);
+        assert_eq!(confirm(&ids[2]).await.unwrap().0["status"], "applied");
+        assert!(!managed_exists());
+        assert_eq!(policy("managed"), access::State::Locked);
+        assert_eq!(
+            confirm(&ids[2]).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+
+        let _ = request_delete("external").await.unwrap();
+        let external = access::load_proposals(&dir).unwrap().pop().unwrap();
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+        assert_eq!(confirm(&external.id).await.unwrap().0["status"], "applied");
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(policy("external"), access::State::Locked);
+
+        lock(&state).create_stack_dir(endpoint, "managed").unwrap();
+        set_policy("managed", access::State::Operate);
+        access::expire_proposals(&dir, access::now() + access::PROPOSAL_SECS);
+        assert!(confirm(&ids[3]).await.is_err());
+        assert!(managed_exists());
+        assert_eq!(policy("managed"), access::State::Operate);
+        let response = delete_stack(State(state.clone()), Extension(browser()), target("hidden"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(!lock(&state).stack_exists(endpoint, "hidden"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_stack_update_preserves_stack_env_on_confirm() {
+        let Some(_) = stack_test_engine().await else {
+            return;
+        };
+        let (state, dir) = stack_test_state();
+        let endpoint = "endpoint-1";
+        let project = "managed";
+        {
+            let store = lock(&state);
+            store
+                .stage_stack_file(endpoint, project, "services: {web: {image: nginx}}")
+                .unwrap();
+            store
+                .stage_stack_env(endpoint, project, "PASSWORD=secret-env")
+                .unwrap();
+            store.commit_stack_file(endpoint, project, true).unwrap();
+        }
+        access::remember_stack_policy(
+            &dir,
+            access::StackPolicyEntry {
+                endpoint_id: endpoint.into(),
+                project: project.into(),
+                state: access::State::Operate,
+                updated_at: access::now(),
+                updated_by: "operator".into(),
+            },
+        )
+        .unwrap();
+        let issued =
+            access::issue_credential(&dir, "operator", access::now(), Default::default()).unwrap();
+        let response = update_stack(
+            State(state.clone()),
+            Extension(Principal::Agent {
+                credential_id: issued.view.id,
+            }),
+            Path((endpoint.into(), project.into())),
+            HeaderMap::new(),
+            Ok(Json(StackBody {
+                project: project.into(),
+                compose: "services: {web: {image: nginx:alpine}}".into(),
+                env: None,
+                repull: false,
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let proposal = access::load_proposals(&dir).unwrap().pop().unwrap();
+        assert!(proposal.payload.get("env").is_none());
+        let Json(result) = confirm_proposal(
+            State(state.clone()),
+            Extension(browser()),
+            Path(proposal.id),
+            same_origin_headers(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "applied");
+        assert_eq!(
+            lock(&state).stack_env_file(endpoint, project).as_deref(),
+            Some("PASSWORD=secret-env")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn policy_entry(

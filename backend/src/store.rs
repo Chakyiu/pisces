@@ -195,13 +195,21 @@ impl Store {
             .map_err(|_| "The Compose file could not be saved.".to_string())
     }
 
-    pub fn commit_stack_file(&self, endpoint_id: &str, project: &str) -> Result<(), String> {
+    pub fn commit_stack_file(
+        &self,
+        endpoint_id: &str,
+        project: &str,
+        replace_env: bool,
+    ) -> Result<(), String> {
         let dir = self
             .stack_dir(endpoint_id, project)
             .ok_or_else(|| "That stack name is not valid.".to_string())?;
         replace_file(&dir.join("compose.yaml.new"), &dir.join("compose.yaml"))
             .map_err(|_| "The Compose file could not be saved.".to_string())?;
-        self.commit_stack_env(endpoint_id, project)?;
+        // Only an explicit environment edit can replace or clear stack.env.
+        if replace_env {
+            self.commit_stack_env(endpoint_id, project)?;
+        }
         self.save_stack_meta(endpoint_id, project, None)
     }
 
@@ -306,8 +314,13 @@ mod tests {
         store
             .stage_stack_file("endpoint-1", "sample", original)
             .unwrap();
+        store
+            .stage_stack_env("endpoint-1", "sample", "MODE=prod")
+            .unwrap();
         assert!(store.stack_file("endpoint-1", "sample").is_none());
-        store.commit_stack_file("endpoint-1", "sample").unwrap();
+        store
+            .commit_stack_file("endpoint-1", "sample", true)
+            .unwrap();
         assert_eq!(
             store.stack_file("endpoint-1", "sample").as_deref(),
             Some(original)
@@ -320,7 +333,13 @@ mod tests {
             store.stack_file("endpoint-1", "sample").as_deref(),
             Some(original)
         );
-        store.commit_stack_file("endpoint-1", "sample").unwrap();
+        store
+            .commit_stack_file("endpoint-1", "sample", false)
+            .unwrap();
+        assert_eq!(
+            store.stack_env_file("endpoint-1", "sample").as_deref(),
+            Some("MODE=prod")
+        );
         assert_eq!(
             store.stack_file("endpoint-1", "sample").as_deref(),
             Some(updated)
@@ -332,6 +351,16 @@ mod tests {
             reopened.stack_file("endpoint-1", "sample").as_deref(),
             Some(updated)
         );
+        reopened
+            .stage_stack_file("endpoint-1", "sample", updated)
+            .unwrap();
+        reopened
+            .stage_stack_env("endpoint-1", "sample", "")
+            .unwrap();
+        reopened
+            .commit_stack_file("endpoint-1", "sample", true)
+            .unwrap();
+        assert!(reopened.stack_env_file("endpoint-1", "sample").is_none());
         reopened.remove_stack("endpoint-1", "sample").unwrap();
         assert!(!reopened.stack_exists("endpoint-1", "sample"));
         fs::remove_dir_all(dir).unwrap();

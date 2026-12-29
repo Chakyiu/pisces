@@ -37,11 +37,12 @@ const KNOWN_KEYS: Record<string, string[]> = {
   start: ["action"],
   stop: ["action"],
   restart: ["action"],
-  "stack-create": ["project", "compose"],
-  "stack-update": ["project", "compose"],
+  "stack-create": ["project", "compose", "repull"],
+  "stack-update": ["project", "compose", "repull"],
   "stack-start": ["action", "repull"],
   "stack-stop": ["action", "repull"],
   "stack-restart": ["action", "repull"],
+  "stack-delete": ["action"],
 };
 
 function bag(payload: unknown): Bag {
@@ -237,8 +238,8 @@ export function duplicateEffect(
 }
 
 /**
- * Effective fields for one proposal. Stack actions return no rows: their
- * payload is a compose file and the review dialog renders it as a diff.
+ * Effective fields for one proposal. The review dialog renders the Compose
+ * file as a separate diff, so these rows describe options outside the file.
  */
 export function effectiveFields(action: string, payload: unknown): ProposalField[] {
   const body = bag(payload);
@@ -320,9 +321,35 @@ export function effectiveFields(action: string, payload: unknown): ProposalField
       ];
     case "stack-start":
     case "stack-stop":
-    case "stack-restart":
       return [
-        { label: "Configuration", value: "Unchanged; this only changes the stack's state" },
+        { label: "Configuration", value: "Unchanged. This only changes the stack's state." },
+        ...unknown,
+      ];
+    case "stack-restart":
+      if (body.repull === true) {
+        return [
+          {
+            label: "Images",
+            value: "With a stored Compose file, pull images, recreate containers and remove orphans. Otherwise restart existing containers without pulling images.",
+          },
+          ...unknown,
+        ];
+      }
+      return [
+        { label: "Configuration", value: "Unchanged. Restart existing containers without pulling images." },
+        ...unknown,
+      ];
+    case "stack-update":
+      if (typeof body.repull !== "boolean") return unknown;
+      return [
+        { label: "Images", value: body.repull ? "Pull images before updating the stack." : "Use local images without pulling." },
+        ...unknown,
+      ];
+    case "stack-delete":
+      return [
+        { label: "Containers", value: "Stop and remove the stack's containers. Keep named volumes." },
+        { label: "Stack files", value: "For a managed stack, delete the stored Compose file and stack.env. For a discovered stack, leave external files untouched." },
+        { label: "AI access", value: "Remove the stack's access policy." },
         ...unknown,
       ];
     default:

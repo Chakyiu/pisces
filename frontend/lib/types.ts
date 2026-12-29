@@ -148,16 +148,16 @@ export type AiAccess = {
   readable: boolean;
 };
 
-export type AiAccessItem = {
+export type AiAccessItem = AiAccessLabel & {
   containerId: string;
   containerName: string;
-  state: AiAccessState;
-  forcedLocked: boolean;
-  reason: string;
-  mount?: string | null;
 };
 
-/** The per-row policy carried on the container list. */
+export type StackAiAccessItem = AiAccessLabel & {
+  project: string;
+};
+
+/** The per-row policy for a container or stack. */
 export type AiAccessLabel = {
   state: AiAccessState;
   forcedLocked: boolean;
