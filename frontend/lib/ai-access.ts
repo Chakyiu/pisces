@@ -19,6 +19,16 @@ export function selectPolicy(saved: AiAccessState, choice: AiAccessState) {
   return { preview: false, save: choice };
 }
 
+export function grantScopeHelp(noun: "container" | "stack") {
+  return noun === "stack"
+    ? "This stack policy applies to stack actions only. Each container keeps its own policy for container actions."
+    : "This container policy is independent of any stack policy.";
+}
+
+export function immediateGrantHelp(noun: "container" | "stack") {
+  return `Direct start, stop and ordinary restart of this ${noun} still need an Immediate credential. An Operate credential queues a proposal.`;
+}
+
 export function auditLabel({ executionMode, outcome }: Pick<AuditEvent, "executionMode" | "outcome">) {
   if (outcome === "unknown") return "Completion unknown";
   if (executionMode === "denied") return "Denied";

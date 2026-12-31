@@ -3,7 +3,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import Link from "next/link";
 import { ApiError, api } from "../lib/api";
-import { arrowChoice, labels, levels, selectPolicy, tones } from "../lib/ai-access";
+import { arrowChoice, grantScopeHelp, immediateGrantHelp, labels, levels, selectPolicy, tones } from "../lib/ai-access";
 import { clock } from "../lib/format";
 import type { AiAccess, AiAccessLabel, AiAccessState } from "../lib/types";
 
@@ -164,6 +164,8 @@ function AiAccessControl({
             {value.mount ? <p>Matched mount: <code>{value.mount}</code>.</p> : null}
             <p>{copy.forced} You can still manage it here in the browser.</p>
           </div>
+        ) : value.reason ? (
+          <p className="ai-help">Locked for the agent because {value.reason}.</p>
         ) : null}
         <div className="bulk ai-seg" role="radiogroup" aria-label={`AI access for ${targetName}`} onKeyDown={onKeyDown}>
           {levels.map((option, index) => {
@@ -207,6 +209,8 @@ function AiAccessControl({
           </div>
         ) : null}
         <p className="ai-help">Both the credential and this {noun} policy must allow the action. The more restrictive setting wins.</p>
+        <p className="ai-help">{grantScopeHelp(noun)}</p>
+        {value.state === "immediate" ? <p className="ai-help">{immediateGrantHelp(noun)}</p> : null}
         <p className="ai-help">Your browser session is unrestricted in every state.</p>
         {value.forcedLocked ? (
           <p className="ai-help">Set by Pisces. Not editable while that risk exists.</p>
@@ -252,7 +256,7 @@ export function ContainerAiAccess({
       copy={{
         locked: "Default. The agent sees one list row — name, state, image, ports. No logs, no details, no actions.",
         read: "The agent can read logs and non-secret details. Environment values, label values, mount paths, and the console stay hidden, and it cannot change anything.",
-        immediate: "Agents with an Immediate credential can start, stop or restart this container without approval. Other changes still require approval.",
+        immediate: "Start, stop or ordinary restart of this container can apply without approval only with an Immediate credential. Other changes still require approval.",
         forced: "This container has host access that the policy cannot override.",
       }}
     />
@@ -278,7 +282,7 @@ export function StackAiAccess({
       copy={{
         locked: "Default. The agent cannot see or act on this stack. Each container keeps its own access policy.",
         read: "The agent can inspect the stack but cannot change it. Environment values, label values, mount sources, Compose secrets, and stack.env values stay hidden.",
-        immediate: "Agents with an Immediate credential can start, stop or restart this stack without approval. Updates, image pulls and deletion still require approval.",
+        immediate: "Start, stop or ordinary restart of this stack can apply without approval only with an Immediate credential. Container actions still use each container policy. Updates, image pulls and deletion still require approval.",
         forced: "A service in this stack has host access that the policy cannot override.",
       }}
     />

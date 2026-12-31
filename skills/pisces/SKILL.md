@@ -76,14 +76,14 @@ When the client cwd is not the pisces repo, use absolute paths in `args`.
 | `pisces_health` | `GET /api/health` |
 | `pisces_endpoints_list` | Registered engines |
 | `pisces_endpoint_overview` | Counts for one endpoint |
-| `pisces_container_list` | Containers visible to the agent |
-| `pisces_container_get` | Inspect with redaction |
+| `pisces_container_list` | Containers visible to the agent. Each row includes `aiAccess.state` and, for this credential, `aiAccess.lifecycle`, `aiAccess.credential` and `aiAccess.limit`. |
+| `pisces_container_get` | Inspect with redaction, including `aiAccess` for this credential |
 | `pisces_container_logs` | Tail logs when allowed |
 | `pisces_container_start` | Start an existing container. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
 | `pisces_container_stop` | Stop an existing container. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
 | `pisces_container_restart` | Restart an existing container. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
-| `pisces_stack_list` | Stacks the agent can read on one endpoint |
-| `pisces_stack_get` | Inspect one stack with secrets redacted |
+| `pisces_stack_list` | Stacks the agent can read on one endpoint, including stack `aiAccess` for this credential |
+| `pisces_stack_get` | Inspect one stack with secrets redacted, including stack `aiAccess` |
 | `pisces_stack_create` | Queue a Compose create proposal (202) |
 | `pisces_stack_update` | Queue a Compose update proposal (202). Image pull with `repull` still waits for the operator. |
 | `pisces_stack_start` | Start existing stack services. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
@@ -91,7 +91,7 @@ When the client cwd is not the pisces repo, use absolute paths in `args`.
 | `pisces_stack_restart` | Restart existing stack services. Ordinary restart is Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). `repull` true always queues a proposal. |
 | `pisces_stack_delete` | Queue a stack-delete proposal (202) |
 
-Container tools stay available, including for containers that belong to a stack. A stack policy does not hide or replace those tools.
+Container tools stay available, including for containers that belong to a stack. A stack policy does not hide or replace those tools. Stack Immediate covers stack start, stop and ordinary restart only. A container restart still needs that container's own Immediate policy. `aiAccess.lifecycle` is `immediate`, `proposal` or `denied` for ordinary start, stop and restart. `aiAccess.limit` is `credential`, `resource`, `forcedLock` or `none`.
 
 ### Policies
 

@@ -227,7 +227,9 @@ function CredentialScreen() {
           )}
           <p className="ai-help" style={{ padding: "0 16px 16px" }}>
             The token and the policy for each container or stack must both allow access. Stack and container
-            policies are independent. Immediate actions appear in the <Link href="/audit-log">Audit log</Link>.
+            policies are independent: a stack Immediate grant covers stack actions only. Direct start, stop
+            and ordinary restart need both grants Immediate; an Operate credential still queues a proposal.
+            Immediate actions appear in the <Link href="/audit-log">Audit log</Link>.
           </p>
         </section>
       ) : null}

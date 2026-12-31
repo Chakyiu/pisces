@@ -63,8 +63,11 @@ grant Immediate, issue a new Immediate credential and set the resource policy se
 The overview lists containers and stacks that are open for Read, Operate, or Immediate. Each row
 links to that resource and can lock it back to Locked. Stack and container policies are
 independent: a stack policy does not change the policies of its containers, and container tools
-stay available for containers that belong to a stack. Choosing Immediate on a resource previews a
-named interruption warning; only the separate confirmation button saves that policy.
+stay available for containers that belong to a stack. Stack Immediate covers stack actions only.
+Agent list and inspect responses include `aiAccess.lifecycle` for ordinary start, stop and restart
+with the presenting credential, plus `aiAccess.limit` when the credential or the resource is the
+more restrictive grant. Choosing Immediate on a resource previews a named interruption warning;
+only the separate confirmation button saves that policy.
 
 Each container has one of four policies:
 

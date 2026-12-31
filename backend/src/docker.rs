@@ -157,6 +157,15 @@ pub struct AiAccessLabel {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount: Option<String>,
+    /// Presenting credential capability. Agent responses only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    /// Ordinary start/stop/restart decision for the presenting credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<String>,
+    /// `credential`, `resource`, `forcedLock`, or `none`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -213,6 +222,8 @@ pub struct ContainerDetail {
     pub networks: Vec<NetworkAttachment>,
     pub env: Vec<EnvOut>,
     pub labels: Vec<LabelOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_access: Option<AiAccessLabel>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -2606,6 +2617,7 @@ fn detail_out(
             labels.sort_by(|a, b| a.key.cmp(&b.key));
             labels
         },
+        ai_access: None,
     }
 }
 
