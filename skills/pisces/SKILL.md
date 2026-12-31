@@ -1,15 +1,16 @@
 ---
 name: pisces-ai
 description: >
-  Control Docker through Pisces under the agent credential and proposal queue.
-  Use when an agent should respect Pisces AI access policies instead of talking
-  to the engine directly. Start skills/pisces/server.mjs as an MCP stdio server.
-  Do not use the docker MCP or the pisces session cookie for this path.
+  Control Docker through Pisces under the agent credential, resource policies,
+  and proposal queue. Use when an agent should respect Pisces AI access
+  policies instead of talking to the engine directly. Start
+  skills/pisces/server.mjs as an MCP stdio server. Do not use the docker MCP
+  or the pisces session cookie for this path.
 ---
 
 # Pisces AI MCP
 
-Stdio MCP server for the **Pisces agent API**. It sends `Authorization: Bearer pisces_agent_…`, is limited by that token's Locked, Read, or Operate capability and by per-container and per-stack AI policies, and turns lifecycle changes into **proposals** the operator confirms in the browser.
+Stdio MCP server for the **Pisces agent API**. It sends `Authorization: Bearer pisces_agent_…`, is limited by that token's Locked, Read, Operate, or Immediate capability and by per-container and per-stack AI policies. Operate stays proposal-gated: those lifecycle changes become **proposals** the operator confirms in the browser. Immediate applies only start, stop, and ordinary restart of existing resources, and only when both the credential and the resource policy are Immediate.
 
 This is the control path for “AI access” in Pisces. The sibling `skills/docker` server talks to the Docker Engine API directly and bypasses Pisces login, policies, and the proposal queue. The six container tools remain available, including for containers that belong to a stack: `pisces_container_list`, `pisces_container_get`, `pisces_container_logs`, `pisces_container_start`, `pisces_container_stop`, and `pisces_container_restart`. The eight stack tools are `pisces_stack_list`, `pisces_stack_get`, `pisces_stack_create`, `pisces_stack_update`, `pisces_stack_start`, `pisces_stack_stop`, `pisces_stack_restart`, and `pisces_stack_delete`.
 
@@ -78,16 +79,16 @@ When the client cwd is not the pisces repo, use absolute paths in `args`.
 | `pisces_container_list` | Containers visible to the agent |
 | `pisces_container_get` | Inspect with redaction |
 | `pisces_container_logs` | Tail logs when allowed |
-| `pisces_container_start` | Queue a container start proposal (202) |
-| `pisces_container_stop` | Queue a container stop proposal (202) |
-| `pisces_container_restart` | Queue a container restart proposal (202) |
+| `pisces_container_start` | Start an existing container. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
+| `pisces_container_stop` | Stop an existing container. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
+| `pisces_container_restart` | Restart an existing container. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
 | `pisces_stack_list` | Stacks the agent can read on one endpoint |
 | `pisces_stack_get` | Inspect one stack with secrets redacted |
 | `pisces_stack_create` | Queue a Compose create proposal (202) |
-| `pisces_stack_update` | Queue a Compose update proposal (202) |
-| `pisces_stack_start` | Queue a stack start proposal (202) |
-| `pisces_stack_stop` | Queue a stack stop proposal (202) |
-| `pisces_stack_restart` | Queue a stack restart proposal (202) |
+| `pisces_stack_update` | Queue a Compose update proposal (202). Image pull with `repull` still waits for the operator. |
+| `pisces_stack_start` | Start existing stack services. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
+| `pisces_stack_stop` | Stop existing stack services. Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). |
+| `pisces_stack_restart` | Restart existing stack services. Ordinary restart is Immediate with both Immediate grants (200, `applied`); otherwise queue a proposal (202). `repull` true always queues a proposal. |
 | `pisces_stack_delete` | Queue a stack-delete proposal (202) |
 
 Container tools stay available, including for containers that belong to a stack. A stack policy does not hide or replace those tools.
@@ -100,9 +101,12 @@ The token capability and the resource policy both have to allow the action. Brow
 | --- | --- |
 | **Locked** (default) | The stack is hidden from list and inspect. |
 | **Read** | Inspect redacted details. Environment values, label values, mount sources, compose secrets, and `stack.env` values stay hidden. Container destinations such as `/data` can remain visible. |
-| **Operate** | Read access plus proposals to start, stop, restart, update, or delete the stack. |
+| **Operate** | Read access plus proposals to start, stop, restart, update, or delete the stack. An operator still confirms those actions. |
+| **Immediate** | Read access plus start, stop, and ordinary restart of the existing stack without a proposal, but only with an Immediate credential. Update, image pull, restart with `repull`, and delete still queue a proposal. |
 
-A Locked token can list endpoints and container rows only, and cannot read stacks. A Read token can list and inspect stacks whose policy allows it, and cannot create proposals. Forced lock still wins: a stack with a high-risk service stays Locked. Creating a stack needs an Operate token. A stack that does not exist yet has no stack policy; after confirm it defaults to Locked.
+Container policies use the same four levels. Immediate on a container applies only start, stop, and ordinary restart of that existing container, and only with an Immediate credential. Settings, duplicate, recreate, and image pull still queue a proposal.
+
+A Locked token can list endpoints and container rows only, and cannot read stacks. A Read token can list and inspect stacks whose policy allows Read, Operate, or Immediate, and cannot create proposals or Immediate actions. An Operate token can queue proposals when the resource policy is Operate or Immediate, and cannot apply Immediate actions. Immediate requires both an Immediate credential and an Immediate resource policy. Forced lock still wins: a stack with a high-risk service stays Locked. Creating a stack needs an Operate or Immediate token. A stack that does not exist yet has no stack policy; after confirm it defaults to Locked. New resources start Locked. Existing credentials and policies are not upgraded. An Immediate stack grant is bound to the current member container IDs; a member ID change requires a fresh Immediate grant.
 
 ### Stack arguments
 
@@ -121,6 +125,8 @@ Every stack tool takes `endpointId`. Every stack tool except `pisces_stack_list`
 
 There is no `stack.env` argument. Do not copy redacted inspect values into an update. A Compose-only update keeps the existing `stack.env`. Compose must be at most 1 MB. `repull` defaults to false. When the operator confirms `pisces_stack_update` with `repull` true, Pisces pulls images before applying the Compose change. When the operator confirms `pisces_stack_restart` with `repull` true, a stack with a stored Compose file pulls images, recreates containers, and removes orphans; a stack without a stored file restarts the existing containers and does not pull.
 
-### Proposals
+### Proposals and Immediate results
 
-Mutations never apply Docker changes immediately. A successful mutation returns `proposalId`, `status`, `action`, `expiresAt`, and `message`. The operator reviews them under **AI access → Proposals**, then confirms or rejects. Proposals expire after one hour and can be decided only once. Confirming stack delete re-checks Operate and any forced lock, then removes the stack the same way the browser delete does and forgets the stack policy. Rejecting the proposal or letting it expire leaves the stack in place.
+Operate actions, and Immediate-policy actions that are not start, stop, or ordinary restart, still queue a proposal. A queued mutation returns 202 with `proposalId`, `status`, `action`, `expiresAt`, and `message`. The operator reviews them under **AI access → Proposals**, then confirms or rejects. Proposals expire after one hour and can be decided only once. Confirming stack delete re-checks Operate or Immediate and any forced lock, then removes the stack the same way the browser delete does and forgets the stack policy. Rejecting the proposal or letting it expire leaves the stack in place.
+
+An Immediate start, stop, or ordinary restart returns 200 only after Docker completes, with `status` `applied`. That status means Docker finished the operation, not that the service is healthy. Failure stays an error. Completion unverified means check the resource before retrying. Immediate actions appear in the Audit log, not as proposal rows. The MCP tool names are unchanged.
