@@ -1,0 +1,28 @@
+import type { AiAccessState, AuditEvent } from "./types";
+
+export const levels = ["locked", "read", "operate", "immediate"] as const;
+export const labels = { locked: "Locked", read: "Read", operate: "Operate", immediate: "Immediate" };
+export const tones = { locked: "muted", read: "ok", operate: "warn", immediate: "ai" };
+
+export function arrowChoice(current: AiAccessState, key: string) {
+  const step = key === "ArrowRight" || key === "ArrowDown" ? 1
+    : key === "ArrowLeft" || key === "ArrowUp" ? -1 : 0;
+  if (!step) return null;
+  return levels[(levels.indexOf(current) + step + levels.length) % levels.length];
+}
+
+// The radio group has no transition that saves Immediate. Only the separate
+// confirmation button can do that, including when the arrow keys wrap.
+export function selectPolicy(saved: AiAccessState, choice: AiAccessState) {
+  if (choice === saved) return { preview: false, save: null };
+  if (choice === "immediate") return { preview: true, save: null };
+  return { preview: false, save: choice };
+}
+
+export function auditLabel({ executionMode, outcome }: Pick<AuditEvent, "executionMode" | "outcome">) {
+  if (outcome === "unknown") return "Completion unknown";
+  if (executionMode === "denied") return "Denied";
+  if (executionMode === "proposal" && outcome === "queued") return "Proposal queued";
+  if (executionMode === "immediate") return outcome === "success" ? "Applied immediately" : "Immediate action failed";
+  return outcome === "success" ? "Success" : "Failure";
+}

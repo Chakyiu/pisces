@@ -371,7 +371,7 @@ function Body({ id, project, endpointName, refreshRef }: { id: string; project: 
               <div className="stack-fact"><span>Compose file</span><strong>{detail.hasFile ? "Stored" : "Not stored"}</strong></div>
             </div>
           </section>
-          <StackAiAccess endpointId={id} project={detail.project} />
+          <StackAiAccess endpointId={id} endpointName={endpointName} project={detail.project} />
           <section className="widget">
             <div className="widget-head">
               <div className="widget-title"><Icon name="containers" /> Containers</div>

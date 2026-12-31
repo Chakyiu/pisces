@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { ApiError, api } from "../../../../lib/api";
 import { atTime, clock, left } from "../../../../lib/format";
 import { unifiedDiff, type DiffLine } from "../../../../lib/diff";
@@ -90,7 +91,8 @@ function ProposalScreen({ refreshRef }: { refreshRef: { current: () => void } })
           </select>
         </div>
         <p className="ai-help" style={{ padding: "0 16px 12px" }}>
-          Confirm and reject run as {username || "the operator"} in this browser.
+          Confirm and reject run as {username || "the operator"} in this browser. Proposals expire after one hour.{" "}
+          Immediate actions appear in the <Link href="/audit-log">Audit log</Link>.
         </p>
         {status === "loading" && !items ? <Loading noun="proposals" /> : null}
         {status === "error" ? (
@@ -106,7 +108,7 @@ function ProposalScreen({ refreshRef }: { refreshRef: { current: () => void } })
           ) : filter === "all" ? (
             <Empty
               title="No proposals yet."
-              body="Agents with Operate access can propose container and stack changes here. Nothing runs until you confirm."
+              body="Agents with Operate or Immediate access can propose changes here. Each proposal requires your approval."
               action={{ label: "See AI access", href: "/ai-access" }}
             />
           ) : (
@@ -363,7 +365,7 @@ function ReviewDialog({
           </p>
         ) : deletingStack ? (
           <p>
-            Confirming deletes {name} as {username || "the operator"} if the stack still allows Operate.
+            Confirming deletes {name} as {username || "the operator"} if the stack still allows Operate or Immediate.
             If you reject the proposal or it expires, the stack stays in place.
           </p>
         ) : (

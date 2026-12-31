@@ -138,7 +138,7 @@ export type Network = {
   removable: boolean;
 };
 
-export type AiAccessState = "locked" | "read" | "operate";
+export type AiAccessState = "locked" | "read" | "operate" | "immediate";
 
 export type AiAccess = {
   state: AiAccessState;
@@ -174,7 +174,7 @@ export type AgentCredential = {
   ttlSecs: number;
   idleSecs: number;
   idleDeadline: number | null;
-  accessTier: "locked" | "read" | "operate";
+  accessTier: AiAccessState;
   state: "active" | "expired" | "revoked" | "idle" | "none";
 };
 
@@ -213,7 +213,10 @@ export type AuditEvent = {
   actorKind: "human" | "ai";
   action: string;
   target: string;
-  outcome: "success" | "failure";
+  endpointId?: string;
+  targetType?: string;
+  executionMode?: "operator" | "proposal" | "immediate" | "denied";
+  outcome: "success" | "failure" | "queued" | "unknown";
 };
 
 export type AuditPage = Page<AuditEvent> & {

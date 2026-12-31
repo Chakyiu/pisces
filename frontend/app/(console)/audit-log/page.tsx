@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "../../../lib/api";
+import { auditLabel } from "../../../lib/ai-access";
 import type { AuditEvent, AuditPage } from "../../../lib/types";
 import { Empty, ErrorState } from "../../../components/bits";
 import { Pager } from "../../../components/gate";
@@ -185,6 +186,7 @@ function AuditLogScreen({ refreshRef }: { refreshRef: { current: () => void } })
                 <th>Actor</th>
                 <th>Kind</th>
                 <th>Action</th>
+                <th>Endpoint</th>
                 <th>Target</th>
                 <th>Outcome</th>
               </tr>
@@ -221,7 +223,8 @@ function AuditLoading() {
 
 function AuditRow({ item }: { item: AuditEvent }) {
   const human = item.actorKind === "human";
-  const success = item.outcome === "success";
+  const tone = item.outcome === "unknown" || item.executionMode === "proposal" ? "warn" : item.outcome === "success" ? "ok" : "bad";
+  const target = item.targetType ? `${item.targetType} ${item.target}` : item.target;
   return (
     <tr>
       <td className="mono audit-time">{exactTime(item.timestamp)}</td>
@@ -233,11 +236,12 @@ function AuditRow({ item }: { item: AuditEvent }) {
         </span>
       </td>
       <td className="mono" title={item.action}>{item.action}</td>
-      <td className="mono truncate audit-target" title={item.target}>{item.target}</td>
+      <td className="mono truncate" title={item.endpointId}>{item.endpointId ?? "—"}</td>
+      <td className="mono truncate audit-target" title={target}>{target}</td>
       <td>
-        <span className={`badge ${success ? "ok" : "bad"}`}>
-          <i className={`sq ${success ? "ok" : "bad"}`} aria-hidden="true" />
-          {success ? "Success" : "Failure"}
+        <span className={`badge ${tone}`}>
+          <i className={`sq ${tone}`} aria-hidden="true" />
+          {auditLabel(item)}
         </span>
       </td>
     </tr>

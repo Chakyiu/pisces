@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Stdio MCP server for the Pisces agent API (proposals, redacted reads). No npm packages.
+// Stdio MCP server for the Pisces agent API. No npm packages.
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -10,6 +10,7 @@ const DEFAULT_BASE = "http://127.0.0.1:8787";
 const AGENT_PREFIX = "pisces_agent_";
 const MAX_TEXT = 48 * 1024;
 const PROJECT_NAME = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const UNVERIFIED = "Completion unverified. Check the resource before retrying.";
 const SUPPORTED_PROTOCOLS = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
 const endpointProp = {
@@ -116,7 +117,7 @@ export const TOOLS = [
   },
   {
     name: "pisces_container_start",
-    description: "Request start; creates a proposal the operator must confirm.",
+    description: "Start an existing container. Applies only with Immediate credential and policy; otherwise requires operator approval.",
     inputSchema: {
       type: "object",
       properties: { endpointId: endpointProp, containerId: containerProp },
@@ -125,7 +126,7 @@ export const TOOLS = [
   },
   {
     name: "pisces_container_stop",
-    description: "Request stop; creates a proposal the operator must confirm.",
+    description: "Stop an existing container. Applies only with Immediate credential and policy; otherwise requires operator approval.",
     inputSchema: {
       type: "object",
       properties: { endpointId: endpointProp, containerId: containerProp },
@@ -134,7 +135,7 @@ export const TOOLS = [
   },
   {
     name: "pisces_container_restart",
-    description: "Request restart; creates a proposal the operator must confirm.",
+    description: "Restart an existing container. Applies only with Immediate credential and policy; otherwise requires operator approval.",
     inputSchema: {
       type: "object",
       properties: { endpointId: endpointProp, containerId: containerProp },
@@ -172,17 +173,17 @@ export const TOOLS = [
   },
   {
     name: "pisces_stack_start",
-    description: "Propose starting a stack for operator confirmation.",
+    description: "Start existing stack services. Applies only with Immediate credential and policy; otherwise requires operator approval.",
     inputSchema: stackSchema(),
   },
   {
     name: "pisces_stack_stop",
-    description: "Propose stopping a stack for operator confirmation.",
+    description: "Stop existing stack services. Applies only with Immediate credential and policy; otherwise requires operator approval.",
     inputSchema: stackSchema(),
   },
   {
     name: "pisces_stack_restart",
-    description: "Propose restarting a stack for operator confirmation.",
+    description: "Restart existing stack services. Applies only with Immediate credential and policy. A repull always requires operator approval.",
     inputSchema: stackSchema({ repull: repullProp }),
   },
   {
@@ -253,19 +254,22 @@ function limitCount(value) {
 }
 
 export function parseApiError(status, body) {
-  const text = body.toString("utf8").trim();
-  if (!text) return `Pisces API ${status}`;
+  // Never forward a daemon error, Compose output, proxy HTML or raw API text.
+  const prefix = `Pisces API ${status}`;
   try {
-    const parsed = JSON.parse(text);
-    const message = parsed?.error?.message;
-    if (typeof message === "string" && message.trim()) {
-      return `Pisces API ${status}: ${message.trim()}`;
-    }
+    const { error } = JSON.parse(body.toString("utf8"));
+    if (error?.code === "completion_unverified") return `${prefix}: ${UNVERIFIED}`;
+    if (error?.code === "immediate_failed") return `${prefix}: Immediate action failed.`;
   } catch {
-    // plain text
+    // Ignore non-JSON error bodies.
   }
-  return `Pisces API ${status}: ${text.slice(0, 500)}`;
+  if (status === 401) return `${prefix}: The agent credential is not active or valid.`;
+  if (status === 403) return `${prefix}: The agent has no access to this action or the resource is locked.`;
+  if (status === 408 || status >= 500) return `${prefix}: ${UNVERIFIED}`;
+  return `${prefix}: Request rejected.`;
 }
+
+class ApiFailure extends Error {}
 
 export function piscesRequest(baseUrl, token, spec) {
   const target = new URL(spec.path, baseUrl);
@@ -290,24 +294,22 @@ export function piscesRequest(baseUrl, token, spec) {
       { method: spec.method, headers, timeout: spec.timeoutMs ?? 60_000 },
       (res) => {
         const chunks = [];
+        res.on("error", reject);
         res.on("data", (chunk) => chunks.push(chunk));
         res.on("end", () => {
           const body = Buffer.concat(chunks);
           const status = res.statusCode ?? 500;
           if (status >= 400) {
-            reject(new Error(parseApiError(status, body)));
+            reject(new ApiFailure(parseApiError(status, body)));
             return;
           }
           if (spec.raw) {
             resolve(body);
             return;
           }
-          if (!body.length) {
-            resolve(null);
-            return;
-          }
           try {
-            resolve(JSON.parse(body.toString("utf8")));
+            const data = body.length ? JSON.parse(body.toString("utf8")) : null;
+            resolve(spec.method === "GET" ? data : { status, body: data });
           } catch {
             reject(new Error(`Pisces API ${status} returned non-JSON`));
           }
@@ -327,15 +329,33 @@ export function makeClient(baseUrl, token) {
   return (spec) => piscesRequest(baseUrl, token, spec);
 }
 
-function proposalResult(proposal, action) {
-  return {
-    proposalId: proposal?.id ?? null,
-    status: proposal?.status ?? "pending",
-    action: proposal?.action ?? action,
-    expiresAt: proposal?.expiresAt ?? null,
-    message:
-      "Queued for operator confirmation in Pisces. The change does not run until they approve.",
-  };
+async function mutation(request, spec, action, target) {
+  let reply;
+  try {
+    reply = await request(spec);
+  } catch (err) {
+    if (err instanceof ApiFailure) throw err;
+    throw new Error(UNVERIFIED);
+  }
+  const { status, body } = reply ?? {};
+  if (status === 202 && body?.status === "pending" && typeof body.id === "string"
+      && /^prp_[a-z0-9_-]+$/i.test(body.id) && !body.id.includes(AGENT_PREFIX)
+      && (body.action === undefined || body.action === action)) {
+    return {
+      proposalId: body.id,
+      status: "pending",
+      action,
+      expiresAt: Number.isSafeInteger(body.expiresAt) ? body.expiresAt : null,
+      message: "Queued for operator confirmation in Pisces. The change does not run until they approve.",
+    };
+  }
+  if (status === 200 && body?.status === "applied" && body.action === action
+      && /^(stack-)?(start|stop|restart)$/.test(action) && !spec.json?.repull
+      && Object.entries(target).every(([key, value]) => body[key] === value)
+      && !["id", "proposalId", "expiresAt", "confirmationLink"].some((key) => key in body)) {
+    return { status: "applied", action, ...target, message: "Applied without operator approval." };
+  }
+  throw new Error(UNVERIFIED);
 }
 
 async function dispatchStack(request, name, args) {
@@ -374,11 +394,7 @@ async function dispatchStack(request, name, args) {
     spec = { method: "POST", path: `${path}/${action}` };
     if (action === "restart" && args.repull !== undefined) spec.json = { repull: args.repull };
   }
-  const proposal = await request(spec);
-  if (!proposal?.id || proposal.status !== "pending") {
-    throw new Error("Pisces did not return a pending stack proposal");
-  }
-  return proposalResult(proposal, `stack-${action}`);
+  return mutation(request, spec, `stack-${action}`, { endpointId, project });
 }
 
 export async function dispatch(request, name, args = {}) {
@@ -431,11 +447,10 @@ export async function dispatch(request, name, args = {}) {
       const endpointId = assertSegment(args.endpointId, "endpointId");
       const containerId = assertSegment(args.containerId, "containerId");
       const action = name.slice("pisces_container_".length);
-      const proposal = await request({
+      return mutation(request, {
         method: "POST",
         path: `/api/endpoints/${encodeURIComponent(endpointId)}/containers/${encodeURIComponent(containerId)}/${action}`,
-      });
-      return proposalResult(proposal, action);
+      }, action, { endpointId, containerId });
     }
     case "pisces_stack_list":
     case "pisces_stack_get":
@@ -453,12 +468,15 @@ export async function dispatch(request, name, args = {}) {
 
 // Compose bodies and API errors can include credentials. Only audit validated
 // identifiers and flags, even for invalid or rejected stack requests.
-function stackAuditArgs(args) {
+function resourceAuditArgs(args) {
   const out = {};
   if (typeof args.endpointId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(args.endpointId)) {
     out.endpointId = args.endpointId;
   }
   if (typeof args.project === "string" && PROJECT_NAME.test(args.project)) out.project = args.project;
+  if (typeof args.containerId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(args.containerId)) {
+    out.containerId = args.containerId;
+  }
   if (typeof args.repull === "boolean") out.repull = args.repull;
   return out;
 }
@@ -485,7 +503,7 @@ export async function handleRpc(message, request, audit = null) {
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "pisces-ai", version: "0.1.0" },
         instructions:
-          "Pisces agent API with proposal queue. Mutations return pending proposals; an operator confirms in the UI.",
+          "Pending means queued for operator approval, not executed. With both Immediate grants, lifecycle calls can return applied: Docker completed the operation, not a service health check. Check the resource before retrying an unverified action.",
       },
     };
   }
@@ -503,8 +521,8 @@ export async function handleRpc(message, request, audit = null) {
       writeToolAudit(audit, { tool: "", args: toolArgs, startedAtMs, outcome: "error", error: message });
       return toolError(id, message);
     }
-    const stackTool = name.startsWith("pisces_stack_");
-    const auditArgs = stackTool ? stackAuditArgs(toolArgs) : toolArgs;
+    const resourceTool = /^pisces_(stack|container)_/.test(name);
+    const auditArgs = resourceTool ? resourceAuditArgs(toolArgs) : toolArgs;
     try {
       const value = await dispatch(request, name, toolArgs);
       const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
@@ -515,8 +533,8 @@ export async function handleRpc(message, request, audit = null) {
         result: { content: [{ type: "text", text: clip(text) }] },
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const error = stackTool ? (message.match(/^Pisces API \d{3}/)?.[0] ?? "Stack request failed") : message;
+      const message = (err instanceof Error ? err.message : String(err)).replace(/pisces_agent_[\w.-]+/g, "[REDACTED]");
+      const error = resourceTool ? (message.match(/^Pisces API \d{3}/)?.[0] ?? "Resource request failed") : message;
       writeToolAudit(audit, { tool: name, args: auditArgs, startedAtMs, outcome: "error", error });
       return toolError(id, message);
     }

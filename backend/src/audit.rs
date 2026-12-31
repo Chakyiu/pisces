@@ -58,6 +58,17 @@ pub enum ActorKind {
 pub enum Outcome {
     Success,
     Failure,
+    Queued,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutionMode {
+    Operator,
+    Proposal,
+    Immediate,
+    Denied,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +80,13 @@ pub struct AuditEvent {
     pub actor_kind: ActorKind,
     pub action: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_type: Option<String>,
+    // Never infer an execution mode for events from an older installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<ExecutionMode>,
     pub outcome: Outcome,
 }
 
@@ -121,8 +139,8 @@ pub fn record(
     timestamp: u64,
     actor: String,
     actor_kind: ActorKind,
-    action: &str,
-    target: String,
+    request: &RequestAction,
+    mode: ExecutionMode,
     outcome: Outcome,
 ) -> Result<(), String> {
     let _guard = audit_guard();
@@ -132,8 +150,11 @@ pub fn record(
         timestamp,
         actor,
         actor_kind,
-        action: action.to_string(),
-        target,
+        action: request.action.to_string(),
+        target: request.target.clone(),
+        endpoint_id: request.endpoint_id.clone(),
+        target_type: request.target_type.map(str::to_owned),
+        execution_mode: Some(mode),
         outcome,
     });
     save_events(dir, &events)
@@ -142,6 +163,17 @@ pub fn record(
 pub struct RequestAction {
     pub action: &'static str,
     pub target: String,
+    pub endpoint_id: Option<String>,
+    pub target_type: Option<&'static str>,
+}
+
+// A failed request can contain an arbitrary path segment. Never treat a token,
+// environment assignment or unvalidated request text as a resource identifier.
+pub fn identifier(text: &str) -> String {
+    if text.contains(crate::access::AGENT_PREFIX) || crate::docker::object_ref(text).is_err() {
+        return "[redacted]".to_string();
+    }
+    text.to_string()
 }
 
 /// Map a mutating route to the stable action shown in the log. Values in the
@@ -220,9 +252,24 @@ pub fn classify(method: &str, path: &str) -> Option<RequestAction> {
         ("POST", ["proposals", id, "reject"]) => Some(("proposal.reject", decode(id))),
         _ => None,
     }?;
+    let endpoint_id = match rest {
+        ["endpoints", id, ..] | ["ai-access", id, _] | ["ai-access", "stacks", id, _] => {
+            Some(identifier(&decode(id)))
+        }
+        _ => None,
+    };
+    let target_type = item
+        .0
+        .strip_prefix("ai-access.")
+        .unwrap_or(item.0)
+        .split('.')
+        .next()
+        .filter(|kind| matches!(*kind, "container" | "stack"));
     Some(RequestAction {
         action: item.0,
         target: item.1,
+        endpoint_id,
+        target_type,
     })
 }
 
@@ -291,8 +338,8 @@ mod tests {
             10,
             "operator".into(),
             ActorKind::Human,
-            "container.stop",
-            "worker".into(),
+            &classify("POST", "/api/endpoints/local/containers/worker/stop").unwrap(),
+            ExecutionMode::Operator,
             Outcome::Success,
         )
         .unwrap();

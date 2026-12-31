@@ -46,6 +46,7 @@ async fn main() {
         auth,
         store: Arc::new(Mutex::new(store)),
         stack_apply: Arc::new(http::StackApplyLocks::default()),
+        docker_writes: Arc::new(tokio::sync::RwLock::new(())),
         data_dir,
     };
     notifications::spawn_docker_watcher(state.data_dir.clone(), state.store.clone());

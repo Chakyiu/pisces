@@ -64,7 +64,7 @@ test("dispatch maps lifecycle calls to proposals", async () => {
   const request = async (spec) => {
     calls.push(spec);
     if (spec.method === "POST" && spec.path.endsWith("/start")) {
-      return { id: "prp_1", status: "pending", action: "start", expiresAt: 999 };
+      return { status: 202, body: { id: "prp_1", status: "pending", action: "start", expiresAt: 999 } };
     }
     return {};
   };
@@ -94,13 +94,42 @@ test("stack arguments are validated before sending an API request", async () => 
   await assert.rejects(dispatch(request, "pisces_stack_apply", target), /Unknown tool/);
 });
 
-test("stack mutations never report a queued proposal without a pending API response", async () => {
-  for (const result of [null, {}, { id: "prp_1", status: "applied" }]) {
-    await assert.rejects(
-      dispatch(async () => result, "pisces_stack_start", { endpointId: "local", project: "web" }),
-      /pending stack proposal/,
-    );
+test("both tool families require unambiguous status, action and identity; never retry", async () => {
+  for (const [name, target, action] of [
+    ["pisces_container_restart", { endpointId: "local", containerId: "web" }, "restart"],
+    ["pisces_stack_restart", { endpointId: "local", project: "web" }, "stack-restart"],
+  ]) {
+    const applied = { ...target, action, status: "applied" };
+    const queued = { id: "prp_1", status: "pending", action };
+    assert.deepEqual(await dispatch(async () => ({ status: 200, body: applied }), name, target),
+      { ...applied, message: "Applied without operator approval." });
+    for (const reply of [
+      null, {}, { status: 204 }, { status: 202, body: applied }, { status: 200, body: queued },
+      { status: 202, body: { ...queued, id: " " } }, { status: 202, body: { ...queued, status: "confirmed" } },
+      { status: 200, body: { ...applied, endpointId: "other" } },
+      { status: 200, body: { ...applied, proposalId: "prp_1" } },
+      { status: 200, body: { ...applied, action: "stop" } },
+      new Error("timeout PASSWORD=private-value"),
+    ]) {
+      let count = 0;
+      const response = await handleRpc({ id: 1, method: "tools/call", params: { name, arguments: target } }, async () => {
+        count++;
+        if (reply instanceof Error) throw reply;
+        return reply;
+      });
+      assert.equal(count, 1);
+      assert.equal(response.result.isError, true);
+      assert.equal(response.result.content[0].text, "Completion unverified. Check the resource before retrying.");
+    }
   }
+  const target = { endpointId: "local", project: "web" };
+  for (const action of ["create", "update", "delete", "restart"]) {
+    const response = { status: 200, body: { ...target, action: `stack-${action}`, status: "applied" } };
+    await assert.rejects(dispatch(async () => response, `pisces_stack_${action}`,
+      { ...target, compose: "services: {}", repull: true }), /Completion unverified/);
+  }
+  assert.equal(parseApiError(502, Buffer.from('{"error":{"code":"immediate_failed","message":"SECRET=value"}}')),
+    "Pisces API 502: Immediate action failed.");
 });
 
 test("tools/call writes an audit record and list does not", async () => {
@@ -149,7 +178,7 @@ test("tools/call writes an audit record and list does not", async () => {
       audit,
     );
     assert.equal(bad.result.isError, true);
-    assert.match(bad.result.content[0].text, /testsecret/);
+    assert.doesNotMatch(bad.result.content[0].text, /testsecret/);
     await handleRpc({ jsonrpc: "2.0", id: 4, method: "tools/list" }, async () => ({}), audit);
     const rows = fs
       .readFileSync(logPath, "utf8")
@@ -204,6 +233,11 @@ test("stdio server talks to Pisces", async () => {
       json(res, 202, { id: "prp_9", status: "pending", action: "start", expiresAt: 1234 });
       return;
     }
+    if (url === "/api/endpoints/local/containers/abc/restart" || url === `${stacks}/fast/stop`) {
+      const target = url.endsWith("/restart") ? { action: "restart", containerId: "abc" } : { action: "stack-stop", project: "fast" };
+      json(res, 200, { ...target, endpointId: "local", status: "applied", payload: "private-value" });
+      return;
+    }
     if (url.startsWith(`${stacks}?`) && req.method === "GET") {
       json(res, 200, { items: [{ project: "web_1" }], total: 1, nextCursor: null });
       return;
@@ -255,6 +289,14 @@ test("stdio server talks to Pisces", async () => {
       await tool(client, "pisces_container_start", { endpointId: "local", containerId: "abc" }),
     );
     assert.equal(proposal.proposalId, "prp_9");
+    for (const [name, args, action] of [
+      ["pisces_container_restart", { containerId: "abc" }, "restart"],
+      ["pisces_stack_stop", { project: "fast" }, "stack-stop"],
+    ]) {
+      const target = { endpointId: "local", ...args };
+      assert.deepEqual(JSON.parse(await tool(client, name, target)),
+        { ...target, action, status: "applied", message: "Applied without operator approval." });
+    }
     const target = { endpointId: "local", project: "web_1" };
     const list = JSON.parse(await tool(client, "pisces_stack_list", {
       endpointId: "local", q: "web", limit: 5, cursor: "10",
@@ -287,6 +329,7 @@ test("stdio server talks to Pisces", async () => {
     });
     assert.equal(denied.result.isError, true);
     assert.match(denied.result.content[0].text, /403.*locked/);
+    assert.doesNotMatch(denied.result.content[0].text, /private-value/);
     assert.ok(seen.every(({ auth }) => auth === "Bearer pisces_agent_test"));
     const log = fs.readFileSync(path.join(auditDir, "audit.jsonl"), "utf8");
     assert.doesNotMatch(log, /private-value|"compose"|"env"/);
