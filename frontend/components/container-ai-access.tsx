@@ -1,34 +1,34 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import Link from "next/link";
 import { ApiError, api } from "../lib/api";
+import { arrowChoice, labels, levels, selectPolicy, tones } from "../lib/ai-access";
 import { clock } from "../lib/format";
 import type { AiAccess, AiAccessLabel, AiAccessState } from "../lib/types";
 
 type AccessCopy = {
   locked: string;
   read: string;
-  operate: string;
+  immediate: string;
   forced: string;
 };
 
 function AiAccessControl({
   path,
   noun,
+  endpointName,
   targetName,
   copy,
 }: {
   path: string;
   noun: "container" | "stack";
+  endpointName: string;
   targetName: string;
   copy: AccessCopy;
 }) {
-  const OPTIONS: { value: AiAccessState; label: string; tone: string; help: string }[] = [
-    { value: "locked", label: "Locked", tone: "", help: copy.locked },
-    { value: "read", label: "Read", tone: "ok", help: copy.read },
-    { value: "operate", label: "Operate", tone: "warn", help: copy.operate },
-  ];
+  const warningId = useId();
+  const [preview, setPreview] = useState(false);
   const [value, setValue] = useState<AiAccess | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [message, setMessage] = useState("");
@@ -57,7 +57,7 @@ function AiAccessControl({
   }, [path]);
 
   async function save(next: AiAccessState) {
-    if (!value || saving || value.forcedLocked || next === value.state) return;
+    if (!value || saving || value.forcedLocked || next === value.state || (next === "immediate" && !preview)) return;
     setSaving(next);
     setFailure("");
     try {
@@ -67,16 +67,19 @@ function AiAccessControl({
       });
       setValue({ ...value, state: next });
       setSaved(new Date());
+      if (preview) buttons.current[levels.indexOf(next)]?.focus();
     } catch (err) {
       const text = err instanceof ApiError ? err.message : "The API did not answer within 10 seconds.";
-      setFailure(`${next[0].toUpperCase()}${next.slice(1)} was not saved. ${text} This ${noun} is still ${value.state}, and the agent's access did not change.`);
+      setFailure(`${labels[next]} was not saved. ${text}`);
+      buttons.current[levels.indexOf(value.state)]?.focus();
     } finally {
+      setPreview(false);
       setSaving(null);
     }
   }
 
   useEffect(() => {
-    if (value?.state !== "operate") {
+    if (value?.state !== "operate" && value?.state !== "immediate") {
       setPending(null);
       return;
     }
@@ -89,19 +92,27 @@ function AiAccessControl({
     return () => { live = false; };
   }, [value?.state]);
 
+  function select(choice: AiAccessState) {
+    if (!value || saving || value.forcedLocked) return;
+    const change = selectPolicy(value.state, choice);
+    setPreview(change.preview);
+    setFailure("");
+    if (change.save) void save(change.save);
+  }
+
+  function cancel() {
+    if (!value || saving) return;
+    setPreview(false);
+    buttons.current[levels.indexOf(value.state)]?.focus();
+  }
+
   function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (!value) return;
-    const keys = ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"];
-    if (!keys.includes(event.key)) return;
+    if (!value || saving || value.forcedLocked) return;
+    const choice = arrowChoice(preview ? "immediate" : value.state, event.key);
+    if (!choice) return;
     event.preventDefault();
-    const enabled = OPTIONS.filter((option) => !(value.forcedLocked && option.value !== "locked"));
-    const index = enabled.findIndex((option) => option.value === value.state);
-    const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
-    const target = enabled[(index + step + enabled.length) % enabled.length];
-    if (!target) return;
-    const all = OPTIONS.findIndex((option) => option.value === target.value);
-    buttons.current[all]?.focus();
-    void save(target.value);
+    buttons.current[levels.indexOf(choice)]?.focus();
+    select(choice);
   }
 
   if (status === "loading" && !value) {
@@ -132,11 +143,20 @@ function AiAccessControl({
     );
   }
 
-  const current = OPTIONS.find((option) => option.value === value.state) ?? OPTIONS[0];
+  const current = preview ? "immediate" : value.state;
+  const canPropose = value.state === "operate" || value.state === "immediate";
 
   return (
-    <section className="widget">
-      <h2>AI access</h2>
+    <section className="widget" onKeyDown={(event) => {
+      if (preview && event.key === "Escape") {
+        event.preventDefault();
+        cancel();
+      }
+    }}>
+      <div className="widget-head">
+        <h2 className="widget-title">AI access</h2>
+        <AiAccessBadge access={value} />
+      </div>
       <div className="widget-pad">
         {value.forcedLocked ? (
           <div className="alert" role="alert">
@@ -146,34 +166,47 @@ function AiAccessControl({
           </div>
         ) : null}
         <div className="bulk ai-seg" role="radiogroup" aria-label={`AI access for ${targetName}`} onKeyDown={onKeyDown}>
-          {OPTIONS.map((option, index) => {
-            const forced = value.forcedLocked && option.value !== "locked";
-            const checked = value.state === option.value;
+          {levels.map((option, index) => {
+            const checked = current === option;
             return (
               <button
-                key={option.value}
+                key={option}
                 ref={(node) => { buttons.current[index] = node; }}
                 className="btn"
                 type="button"
                 role="radio"
                 aria-checked={checked}
-                aria-disabled={forced || value.forcedLocked || undefined}
+                aria-disabled={value.forcedLocked || Boolean(saving)}
+                aria-describedby={checked && preview ? warningId : undefined}
                 tabIndex={checked ? 0 : -1}
-                title={forced ? `Not available: ${value.reason}` : undefined}
-                disabled={forced || value.forcedLocked || Boolean(saving)}
-                onClick={() => void save(option.value)}
+                title={value.forcedLocked ? `Not available: ${value.reason}` : undefined}
+                disabled={value.forcedLocked}
+                onClick={() => select(option)}
               >
-                <i className={`sq ${option.tone}`} />
-                {option.label}
+                <i className={`sq ${tones[option]}`} />
+                {labels[option]}
               </button>
             );
           })}
         </div>
-        <p className="ai-help">{current.help}</p>
-        <p className="ai-help">
-          Both the token and this {noun} policy must allow the action. A Read token can only
-          read, even when this policy allows Operate.
-        </p>
+        <p className="ai-help">{current === "operate" ? "Request changes. An operator must approve each proposal." : copy[current]}</p>
+        {preview ? (
+          <div className="alert ai-confirm">
+            <p id={warningId} role="status">
+              Enable Immediate for {noun} <strong>{targetName}</strong> on <strong>{endpointName}</strong>?{" "}
+              {noun === "stack"
+                ? "This can interrupt every service, including containers individually set to Locked."
+                : "This can interrupt the service."}
+            </p>
+            <div className="ai-confirm-actions">
+              <button className="btn primary" type="button" aria-describedby={warningId} disabled={Boolean(saving)} onClick={() => void save("immediate")}>
+                Enable Immediate for this {noun}
+              </button>
+              <button className="btn" type="button" disabled={Boolean(saving)} onClick={cancel}>Cancel</button>
+            </div>
+          </div>
+        ) : null}
+        <p className="ai-help">Both the credential and this {noun} policy must allow the action. The more restrictive setting wins.</p>
         <p className="ai-help">Your browser session is unrestricted in every state.</p>
         {value.forcedLocked ? (
           <p className="ai-help">Set by Pisces. Not editable while that risk exists.</p>
@@ -182,15 +215,15 @@ function AiAccessControl({
             {saving ? "Saving…" : saved ? `Saved ${clock(saved)}.` : ""}
           </p>
         )}
-        {value.state === "operate" && pending !== null ? (
+        {canPropose ? (
           <Link className="ai-link" href="/ai-access/proposals">
-            {pending === 0 ? "The proposal queue is empty." : `Review ${pending} pending proposal${pending === 1 ? "" : "s"}.`}
+            {pending === null ? "View proposals" : pending === 0 ? "The proposal queue is empty." : `Review ${pending} pending proposal${pending === 1 ? "" : "s"}.`}
           </Link>
         ) : null}
+        {value.state === "immediate" ? <p className="ai-help">Immediate actions appear in the <Link href="/audit-log">Audit log</Link>.</p> : null}
         {failure ? (
           <div className="alert bad" role="alert">
             <strong>{failure}</strong>
-            <button className="btn" type="button" onClick={() => void save(current.value)}>Try again</button>
           </div>
         ) : null}
       </div>
@@ -200,23 +233,27 @@ function AiAccessControl({
 
 export function ContainerAiAccess({
   endpointId,
+  endpointName,
   containerId,
   containerName,
 }: {
   endpointId: string;
+  endpointName: string;
   containerId: string;
   containerName: string;
 }) {
   return (
     <AiAccessControl
+      key={`${endpointId}/${containerId}`}
+      endpointName={endpointName}
       path={`/api/ai-access/${endpointId}/${encodeURIComponent(containerId)}`}
       noun="container"
       targetName={containerName}
       copy={{
         locked: "Default. The agent sees one list row — name, state, image, ports. No logs, no details, no actions.",
         read: "The agent can read logs and non-secret details. Environment values, label values, mount paths, and the console stay hidden, and it cannot change anything.",
-        operate: "Everything in Read, plus start, stop, restart, settings, duplicate, and recreate as proposals you confirm. The agent never calls Docker itself.",
-        forced: "A container that mounts the Docker socket, the Docker named pipe, host /, or the Pisces data directory can take over this machine, so Read and Operate are not offered.",
+        immediate: "Agents with an Immediate credential can start, stop or restart this container without approval. Other changes still require approval.",
+        forced: "This container has host access that the policy cannot override.",
       }}
     />
   );
@@ -224,21 +261,25 @@ export function ContainerAiAccess({
 
 export function StackAiAccess({
   endpointId,
+  endpointName,
   project,
 }: {
   endpointId: string;
+  endpointName: string;
   project: string;
 }) {
   return (
     <AiAccessControl
+      key={`${endpointId}/${project}`}
+      endpointName={endpointName}
       path={`/api/ai-access/stacks/${endpointId}/${encodeURIComponent(project)}`}
       noun="stack"
       targetName={project}
       copy={{
         locked: "Default. The agent cannot see or act on this stack. Each container keeps its own access policy.",
         read: "The agent can inspect the stack but cannot change it. Environment values, label values, mount sources, Compose secrets, and stack.env values stay hidden.",
-        operate: "Everything in Read, plus proposals to start, stop, restart, update, or delete this stack. Nothing runs until you confirm.",
-        forced: "A stack with a service that mounts the Docker socket, the Docker named pipe, host /, or the Pisces data directory can take over this machine, so Read and Operate are not offered.",
+        immediate: "Agents with an Immediate credential can start, stop or restart this stack without approval. Updates, image pulls and deletion still require approval.",
+        forced: "A service in this stack has host access that the policy cannot override.",
       }}
     />
   );
@@ -254,8 +295,8 @@ export function AiAccessBadge({ access }: { access?: AiAccessLabel | null }) {
       </span>
     );
   }
-  const tone = access.state === "read" ? "ok" : access.state === "operate" ? "warn" : "muted";
-  const label = access.state === "read" ? "Read" : access.state === "operate" ? "Operate" : "Locked";
+  const tone = tones[access.state];
+  const label = labels[access.state];
   return (
     <span className={`badge ${tone}`}>
       <i className={`sq ${tone}`} />{label}

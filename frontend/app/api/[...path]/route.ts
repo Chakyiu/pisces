@@ -63,6 +63,15 @@ async function proxy(req: NextRequest, ctx: { params: Promise<{ path: string[] }
   try {
     upstream = await fetch(target, init);
   } catch {
+    if (authorization && req.method === "POST" && /\/(start|stop|restart)$/.test(pathname)) {
+      return Response.json({
+        error: {
+          code: "completion_unverified",
+          message: "Completion unverified. Check the resource before retrying.",
+          retryable: false,
+        },
+      }, { status: 502 });
+    }
     return Response.json(API_DOWN, { status: 503 });
   }
 

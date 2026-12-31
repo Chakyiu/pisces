@@ -357,7 +357,7 @@ function Body({
             <Fact label="Started" value={stamp(detail.started)} mono />
           </div>
         </section>
-        <ContainerAiAccess endpointId={endpointId} containerId={detail.id} containerName={detail.name} />
+        <ContainerAiAccess endpointId={endpointId} endpointName={endpointName} containerId={detail.id} containerName={detail.name} />
       </section>
       <section
         id="container-panel-files"

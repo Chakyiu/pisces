@@ -3,35 +3,22 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ApiError, api } from "../../../lib/api";
+import { labels, levels } from "../../../lib/ai-access";
 import { atTime, left } from "../../../lib/format";
 import type { AgentCredential, AiAccessItem, AiAccessState, Endpoint, IssuedCredential, StackAiAccessItem } from "../../../lib/types";
 import { Dialog, ErrorState, Icon, Loading } from "../../../components/bits";
 import { AiAccessTabs } from "../../../components/ai-access-tabs";
+import { AiAccessBadge } from "../../../components/container-ai-access";
 import { PageFrame, useConsole } from "../../../components/shell";
 
 type Capability = AgentCredential["accessTier"];
 
-const CAPABILITY_CHOICES: { value: Capability; label: string; help: string }[] = [
-  {
-    value: "locked",
-    label: "Locked",
-    help: "The token can list endpoints and container rows only. No details, logs, or changes.",
-  },
-  {
-    value: "read",
-    label: "Read",
-    help: "The token can read container logs and inspect redacted container and stack details where their policies allow it. It cannot create proposals.",
-  },
-  {
-    value: "operate",
-    label: "Operate",
-    help: "Everything in Read, plus proposals to create containers and stacks. Changes to existing resources, including stack deletion, require an Operate policy.",
-  },
-];
-
-function capabilityLabel(tier: Capability): string {
-  return tier === "operate" ? "Operate" : tier === "read" ? "Read" : "Locked";
-}
+const capabilityHelp: Record<Capability, string> = {
+  locked: "The token can list endpoints and container rows only. No details, logs, or changes.",
+  read: "The token can read container logs and inspect redacted container and stack details where their policies allow it. It cannot create proposals.",
+  operate: "Request changes. An operator must approve each proposal.",
+  immediate: "Can start, stop or restart resources set to Immediate without approval. This includes future Immediate grants on endpoints this credential can access.",
+};
 
 function statusLabel(state: AgentCredential["state"]): string {
   switch (state) {
@@ -164,8 +151,7 @@ function CredentialScreen() {
     }
   }
 
-  const activeOperate = credentials.some((item) => item.state === "active" && item.accessTier === "operate");
-  const selectedCapability = CAPABILITY_CHOICES.find((item) => item.value === capability) ?? CAPABILITY_CHOICES[1];
+  const canPropose = credentials.some((item) => item.state === "active" && (item.accessTier === "operate" || item.accessTier === "immediate"));
 
   return (
     <div className="stack">
@@ -191,8 +177,8 @@ function CredentialScreen() {
             </button>
           </div>
           <p className="ai-help" style={{ padding: "0 16px" }}>
-            Every token expires 365 days after issue and carries one capability: Locked, Read, or Operate.
-            Issuing a token does not replace or revoke the others. Pisces keeps verifiers, never secrets.
+            Every token expires 365 days after issue. To grant Immediate, issue a new credential.
+            Existing tokens keep their capabilities until revoked or expired. Pisces keeps verifiers, never secrets.
           </p>
           {credentials.length === 0 ? (
             <p className="ai-help" style={{ padding: "0 16px 16px" }}>
@@ -216,7 +202,7 @@ function CredentialScreen() {
                   {credentials.map((item) => (
                     <tr key={item.id}>
                       <td className="cell-secondary mono" title={item.id}>{item.id}</td>
-                      <td className="cell-status">{capabilityLabel(item.accessTier)}</td>
+                      <td className="cell-status">{labels[item.accessTier]}</td>
                       <td className="cell-status">{statusLabel(item.state)}</td>
                       <td className="cell-secondary" title={`TTL ${ttlLabel(item.ttlSecs)}`}>
                         {item.state === "active" ? `${atTime(item.expiresAt)} (${left(item.expiresAt)})` : atTime(item.expiresAt)}
@@ -241,7 +227,7 @@ function CredentialScreen() {
           )}
           <p className="ai-help" style={{ padding: "0 16px 16px" }}>
             The token and the policy for each container or stack must both allow access. Stack and container
-            policies are independent. Your sign-in secrets are never displayed here.
+            policies are independent. Immediate actions appear in the <Link href="/audit-log">Audit log</Link>.
           </p>
         </section>
       ) : null}
@@ -251,7 +237,7 @@ function CredentialScreen() {
           <AuthorizedResources kind="stack" />
         </>
       ) : null}
-      {status === "ready" && (activeOperate || pending > 0) ? (
+      {status === "ready" && (canPropose || pending > 0) ? (
         <p className="ai-help">
           <Link className="ai-link" href="/ai-access/proposals">
             {pending === 0 ? "Open the proposal queue." : `Review ${pending} pending proposal${pending === 1 ? "" : "s"}.`}
@@ -273,12 +259,12 @@ function CredentialScreen() {
                 value={capability}
                 onChange={(event) => setCapability(event.target.value as Capability)}
               >
-                {CAPABILITY_CHOICES.map((choice) => (
-                  <option key={choice.value} value={choice.value}>{choice.label}</option>
+                {levels.map((choice) => (
+                  <option key={choice} value={choice}>{labels[choice]}</option>
                 ))}
               </select>
             </label>
-            <p className="help">{selectedCapability.help}</p>
+            <p className="help" role="status">{capabilityHelp[capability]}</p>
             <label className="label">
               Idle expiry (days)
               <input
@@ -295,7 +281,7 @@ function CredentialScreen() {
             <div className="dialog-actions">
               <button className="btn" type="button" onClick={() => setChooserOpen(false)}>Cancel</button>
               <button className="btn primary" type="button" disabled={Boolean(busy)} onClick={() => void issue()}>
-                {busy === "issue" ? "Issuing…" : "Issue credential"}
+                {busy === "issue" ? "Issuing…" : capability === "immediate" ? "Issue Immediate credential" : "Issue credential"}
               </button>
             </div>
           </>
@@ -387,8 +373,7 @@ function AuthorizedResources({ kind }: { kind: "container" | "stack" }) {
     }
   }
 
-  const open = rows?.filter((row) => row.state === "read" || row.state === "operate") ?? [];
-  const read = open.filter((row) => row.state === "read").length;
+  const open = rows?.filter((row) => row.state !== "locked") ?? [];
 
   return (
     <section className="widget" aria-label={title}>
@@ -396,7 +381,9 @@ function AuthorizedResources({ kind }: { kind: "container" | "stack" }) {
         <div className="widget-title">{title}</div>
         <div className="grow" />
         {rows && unavailable.length === 0 ? (
-          <span className="note" role="status">{read} Read · {open.length - read} Operate · {rows.length - open.length} Locked</span>
+          <span className="note" role="status">
+            {levels.map((level) => `${rows.filter((row) => row.state === level).length} ${labels[level]}`).join(" · ")}
+          </span>
         ) : null}
       </div>
       {error ? <div className="alert bad" role="alert">{error}</div> : null}
@@ -406,7 +393,7 @@ function AuthorizedResources({ kind }: { kind: "container" | "stack" }) {
       {!rows ? <Loading noun={`${kind} policies`} /> : null}
       {rows && open.length === 0 && unavailable.length === 0 ? (
         <p className="ai-help" style={{ padding: "0 16px 16px" }}>
-          No {kind}s are open for Read or Operate. The default is Locked.
+          All {kind}s are Locked by default. None currently allow agent access.
         </p>
       ) : null}
       {open.length > 0 ? (
@@ -416,7 +403,7 @@ function AuthorizedResources({ kind }: { kind: "container" | "stack" }) {
               <tr>
                 <th>{stack ? "Stack" : "Container"}</th>
                 <th>Environment</th>
-                <th>Access</th>
+                <th>Resource policy</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -431,18 +418,23 @@ function AuthorizedResources({ kind }: { kind: "container" | "stack" }) {
                       <Link className="name-link" href={href} translate="no">{row.name}</Link>
                     </td>
                     <td className="cell-secondary">{row.endpoint.name}</td>
-                    <td className="cell-status">{capabilityLabel(row.state)}</td>
+                    <td className="cell-status"><AiAccessBadge access={{ state: row.state, forcedLocked: false, reason: "" }} /></td>
                     <td className="cell-action">
-                      <button
-                        className="btn"
-                        type="button"
-                        disabled={Boolean(locking)}
-                        title={label}
-                        aria-label={label}
-                        onClick={() => void lock(row)}
-                      >
-                        {locking === path ? "Locking…" : "Lock"}
-                      </button>
+                      <div className="ai-policy-actions">
+                        {row.state === "operate" || row.state === "immediate" ? (
+                          <Link className="btn" href="/ai-access/proposals">Proposals</Link>
+                        ) : null}
+                        <button
+                          className="btn"
+                          type="button"
+                          disabled={Boolean(locking)}
+                          title={label}
+                          aria-label={label}
+                          onClick={() => void lock(row)}
+                        >
+                          {locking === path ? "Locking…" : "Lock"}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -507,7 +499,7 @@ function IssuedDialog({ issued, onDone }: { issued: IssuedCredential; onDone: ()
         </div>
         <p className="ai-help">
           Expires {atTime(issued.expiresAt)} ({left(issued.expiresAt)}). TTL {ttlLabel(issued.ttlSecs)}.
-          Capability {capabilityLabel(issued.accessTier)}. Idle deadline{" "}
+          Capability {labels[issued.accessTier]}. Idle deadline{" "}
           {issued.idleDeadline ? `${atTime(issued.idleDeadline)} (${left(issued.idleDeadline)})` : "disabled"}.
           Store it in the agent&apos;s own configuration. Do not put it in a container environment
           variable, a Docker label, or a shared log.

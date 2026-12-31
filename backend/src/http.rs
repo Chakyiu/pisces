@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 use crate::access::{self, Principal};
-use crate::audit::{self, ActorKind, AuditEvent, Outcome};
+use crate::audit::{self, ActorKind, AuditEvent, ExecutionMode, Outcome};
 use crate::auth::{self, AuthConfig};
 use crate::docker;
 use crate::error::ApiError;
@@ -28,11 +28,19 @@ use crate::page::{self, ListPage};
 use crate::stacks;
 use crate::store::{self, Endpoint, Store};
 
+mod immediate;
+#[cfg(all(test, unix))]
+mod immediate_tests;
+use immediate::{completion_unverified, unverified_target};
+
 #[derive(Clone)]
 pub struct AppState {
     pub auth: AuthConfig,
     pub store: Arc<Mutex<Store>>,
     pub stack_apply: Arc<StackApplyLocks>,
+    /// Every Docker endpoint here points to the same local daemon. An Immediate
+    /// dispatch must exclude even a browser write via a different alias or stack.
+    pub docker_writes: Arc<tokio::sync::RwLock<()>>,
     /// Endpoint list, agent credential, AI policy and proposals all live here.
     pub data_dir: std::path::PathBuf,
 }
@@ -223,6 +231,7 @@ struct DuplicateBody {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct StackRepullBody {
     #[serde(default)]
     repull: bool,
@@ -288,7 +297,7 @@ struct IssuedCredentialOut {
 
 #[derive(Deserialize)]
 struct AiAccessBody {
-    state: String,
+    state: access::State,
 }
 
 #[derive(Serialize)]
@@ -341,9 +350,10 @@ fn issue_params_from_body(body: &[u8]) -> Result<access::IssueParams, ApiError> 
         "locked" => access::AccessTier::Locked,
         "read" => access::AccessTier::Read,
         "operate" => access::AccessTier::Operate,
+        "immediate" => access::AccessTier::Immediate,
         _ => {
             return Err(ApiError::validation(
-                "Capability must be locked, read or operate.",
+                "Capability must be locked, read, operate or immediate.",
             ))
         }
     };
@@ -536,61 +546,81 @@ async fn no_store(req: Request, next: Next) -> Response {
     response
 }
 
+/// Set only by the queue or after an actual dispatch. A generic 2xx is
+/// insufficient evidence of execution.
+#[derive(Clone)]
+struct AgentWrite {
+    mode: ExecutionMode,
+    outcome: Outcome,
+    target: String,
+}
+
 fn audit_request(
     state: &AppState,
     principal: &Principal,
     method: &str,
     path: &str,
-    status: StatusCode,
+    response: &Response,
 ) {
-    let Some(request) = audit::classify(method, path) else {
+    let Some(mut request) = audit::classify(method, path) else {
         return;
     };
     let (actor, actor_kind) = match principal {
         Principal::Browser { username } => (username.clone(), ActorKind::Human),
         Principal::Agent { credential_id } => (credential_id.clone(), ActorKind::Ai),
     };
-    let mut target = request.target;
     if request.action.starts_with("proposal.") {
         if let Ok(proposals) = access::load_proposals(&state.data_dir) {
-            if let Some(proposal) = proposals.iter().find(|proposal| proposal.id == target) {
-                target = proposal
-                    .container_name
-                    .clone()
-                    .or_else(|| proposal.project.clone())
-                    .or_else(|| proposal.container_id.clone())
-                    .unwrap_or(target);
+            if let Some(proposal) = proposals
+                .iter()
+                .find(|proposal| proposal.id == request.target)
+            {
+                request.endpoint_id = Some(audit::identifier(&proposal.endpoint_id));
+                request.target_type = Some(if proposal.project.is_some() {
+                    "stack"
+                } else {
+                    "container"
+                });
+                request.target = proposal_target(proposal);
             }
         }
     }
-    let outcome = if status.is_client_error() || status.is_server_error() {
-        Outcome::Failure
+    let (mode, outcome) = if let Some(write) = response.extensions().get::<AgentWrite>() {
+        request.target = write.target.clone();
+        (write.mode, write.outcome)
+    } else if principal.is_agent() {
+        request.target = audit::identifier(&request.target);
+        (ExecutionMode::Denied, Outcome::Failure)
+    } else if response.status().is_success() {
+        (ExecutionMode::Operator, Outcome::Success)
     } else {
-        Outcome::Success
+        (ExecutionMode::Operator, Outcome::Failure)
     };
     if let Err(message) = audit::record(
         &state.data_dir,
         access::now(),
         actor,
         actor_kind,
-        request.action,
-        target.clone(),
+        &request,
+        mode,
         outcome,
     ) {
         eprintln!("audit log: {message}");
+    }
+    // A queued or refused request is not a Docker action-result notice.
+    if matches!(mode, ExecutionMode::Proposal | ExecutionMode::Denied)
+        || outcome == Outcome::Unknown
+    {
+        return;
     }
     let endpoints: Vec<(String, String)> = lock(state)
         .list()
         .into_iter()
         .map(|endpoint| (endpoint.id, endpoint.name))
         .collect();
-    if let Some(notice) = notifications::action_notice(
-        request.action,
-        &target,
-        outcome,
-        path,
-        &endpoints,
-    ) {
+    if let Some(notice) =
+        notifications::action_notice(request.action, &request.target, outcome, path, &endpoints)
+    {
         if let Err(message) = notifications::record(&state.data_dir, notice, access::now()) {
             eprintln!("notifications: {message}");
         }
@@ -605,8 +635,16 @@ async fn run_audited(
     path: &str,
 ) -> Response {
     let method = req.method().as_str().to_string();
+    let _browser_write = if principal.is_browser()
+        && path.starts_with("/api/endpoints/")
+        && matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+    {
+        Some(state.docker_writes.read().await)
+    } else {
+        None
+    };
     let response = next.run(req).await;
-    audit_request(state, principal, &method, path, response.status());
+    audit_request(state, principal, &method, path, &response);
     response
 }
 
@@ -616,8 +654,13 @@ fn audit_login(state: &AppState, actor: &str, outcome: Outcome) {
         access::now(),
         actor.to_string(),
         ActorKind::Human,
-        "auth.login",
-        "session".to_string(),
+        &audit::RequestAction {
+            action: "auth.login",
+            target: "session".into(),
+            endpoint_id: None,
+            target_type: None,
+        },
+        ExecutionMode::Operator,
         outcome,
     ) {
         eprintln!("audit log: {message}");
@@ -665,7 +708,7 @@ async fn require_auth(State(state): State<AppState>, mut req: Request, next: Nex
                         },
                         req.method().as_str(),
                         &path,
-                        response.status(),
+                        &response,
                     );
                     return response;
                 }
@@ -693,6 +736,15 @@ async fn require_auth(State(state): State<AppState>, mut req: Request, next: Nex
         };
         let principal = Principal::Agent { credential_id };
         req.extensions_mut().insert(principal.clone());
+        if access::agent_route(req.method().as_str(), &path) == access::RouteAccess::Mutate {
+            // Keep the lock and record the actual result even if an MCP client
+            // times out or the HTTP connection closes during execution.
+            return tokio::spawn(
+                async move { run_audited(&state, req, next, &principal, &path).await },
+            )
+            .await
+            .unwrap_or_else(|_| completion_unverified().into_response());
+        }
         return run_audited(&state, req, next, &principal, &path).await;
     }
 
@@ -805,13 +857,7 @@ fn require_access_operate(value: &AccessState) -> Result<(), ApiError> {
 
 fn ai_access_out(value: AccessState) -> AiAccessOut {
     AiAccessOut {
-        state: if value.state.allows_operate() {
-            "operate"
-        } else if value.state.allows_read() {
-            "read"
-        } else {
-            "locked"
-        },
+        state: value.state.as_str(),
         forced_locked: value.forced,
         reason: value.reason,
         mount: value.mount,
@@ -961,7 +1007,11 @@ async fn stack_access_for(
     containers: &[docker::StackContainerOut],
 ) -> Result<AccessState, ApiError> {
     for container in containers {
+        docker::object_ref(&container.id)?;
         let live = docker::live_access(&container.id).await?;
+        if live.id != container.id {
+            return Err(unverified_target());
+        }
         let forced = access::forced_lock(&state.data_dir, &live);
         if forced.locked {
             return Ok(AccessState {
@@ -974,7 +1024,7 @@ async fn stack_access_for(
         }
     }
     Ok(AccessState {
-        state: access::stack_policy_state(policy, endpoint_id, project),
+        state: access::stack_policy_state(policy, endpoint_id, project, &member_ids(containers)),
         forced: false,
         reason: String::new(),
         mount: None,
@@ -982,17 +1032,27 @@ async fn stack_access_for(
     })
 }
 
+fn member_ids(containers: &[docker::StackContainerOut]) -> Vec<String> {
+    let mut ids: Vec<_> = containers.iter().map(|item| item.id.clone()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+async fn stack_members(project: &str) -> Result<Vec<docker::StackContainerOut>, ApiError> {
+    Ok(docker::list_stacks("")
+        .await?
+        .into_iter()
+        .find(|stack| stack.project == project)
+        .map(|stack| stack.containers)
+        .unwrap_or_default())
+}
+
 async fn stack_access(
     state: &AppState,
     endpoint_id: &str,
     project: &str,
 ) -> Result<AccessState, ApiError> {
-    let containers = docker::list_stacks("")
-        .await?
-        .into_iter()
-        .find(|stack| stack.project == project)
-        .map(|stack| stack.containers)
-        .unwrap_or_default();
+    let containers = stack_members(project).await?;
     let policy = access::load_stack_policy(&state.data_dir);
     stack_access_for(state, &policy, endpoint_id, project, &containers).await
 }
@@ -1164,17 +1224,7 @@ async fn put_ai_access(
 ) -> Result<StatusCode, ApiError> {
     browser_only(&principal)?;
     same_origin_guard(&headers)?;
-    let body = take_json(body)?;
-    let requested = match body.state.trim() {
-        "locked" => access::State::Locked,
-        "read" => access::State::Read,
-        "operate" => access::State::Operate,
-        _ => {
-            return Err(ApiError::validation(
-                "State must be locked, read or operate.",
-            ))
-        }
-    };
+    let requested = take_json(body)?.state;
     let username = match &principal {
         Principal::Browser { username } => username.clone(),
         Principal::Agent { .. } => String::new(),
@@ -1240,27 +1290,19 @@ async fn put_stack_ai_access(
 ) -> Result<StatusCode, ApiError> {
     browser_only(&principal)?;
     same_origin_guard(&headers)?;
-    let body = take_json(body)?;
-    let requested = match body.state.trim() {
-        "locked" => access::State::Locked,
-        "read" => access::State::Read,
-        "operate" => access::State::Operate,
-        _ => {
-            return Err(ApiError::validation(
-                "State must be locked, read or operate.",
-            ))
-        }
-    };
+    let requested = take_json(body)?.state;
     let username = match &principal {
         Principal::Browser { username } => username.clone(),
         Principal::Agent { .. } => String::new(),
     };
     let endpoint = require_docker(&state, &id)?;
     stacks::validate_project_name(&project)?;
-    if !stack_known(&state, &endpoint.id, &project).await? {
+    let members = stack_members(&project).await?;
+    if members.is_empty() && !lock(&state).stack_exists(&endpoint.id, &project) {
         return Err(ApiError::not_found(format!("{project} was not found.")));
     }
-    let value = stack_access(&state, &endpoint.id, &project).await?;
+    let policy = access::load_stack_policy(&state.data_dir);
+    let value = stack_access_for(&state, &policy, &endpoint.id, &project, &members).await?;
     if value.forced {
         return Err(ApiError::conflict(format!(
             "Forced lock: {}. Revoke the access on the host; the policy cannot override it.",
@@ -1272,6 +1314,7 @@ async fn put_stack_ai_access(
         access::StackPolicyEntry {
             endpoint_id: endpoint.id.clone(),
             project,
+            member_ids: (requested == access::State::Immediate).then(|| member_ids(&members)),
             state: requested,
             updated_at: access::now(),
             updated_by: username,
@@ -1398,8 +1441,15 @@ async fn list_audit_log(
             return false;
         }
         if !q.is_empty() {
-            let haystack =
-                format!("{} {} {}", item.actor, item.action, item.target).to_ascii_lowercase();
+            let haystack = format!(
+                "{} {} {} {} {}",
+                item.actor,
+                item.action,
+                item.target,
+                item.endpoint_id.as_deref().unwrap_or_default(),
+                item.target_type.as_deref().unwrap_or_default(),
+            )
+            .to_ascii_lowercase();
             if !haystack.contains(&q) {
                 return false;
             }
@@ -1571,6 +1621,7 @@ async fn confirm_proposal(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     browser_only(&principal)?;
     same_origin_guard(&headers)?;
+    let _write = state.docker_writes.write().await;
     let username = match &principal {
         Principal::Browser { username } => username.clone(),
         Principal::Agent { .. } => String::new(),
@@ -1643,6 +1694,16 @@ async fn reject_proposal(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn proposal_target(proposal: &access::Proposal) -> String {
+    proposal
+        .container_id
+        .as_deref()
+        .or(proposal.project.as_deref())
+        .or(proposal.container_name.as_deref())
+        .map(audit::identifier)
+        .unwrap_or_else(|| proposal.id.clone())
+}
+
 async fn propose(
     state: &AppState,
     principal: &Principal,
@@ -1663,7 +1724,12 @@ async fn propose(
     };
     let proposal = access::create_proposal(&state.data_dir, request, issuer, access::now())
         .map_err(ApiError::unavailable)?;
-    Ok((StatusCode::ACCEPTED, Json(proposal)).into_response())
+    let write = AgentWrite {
+        mode: ExecutionMode::Proposal,
+        outcome: Outcome::Queued,
+        target: proposal_target(&proposal),
+    };
+    Ok((StatusCode::ACCEPTED, Extension(write), Json(proposal)).into_response())
 }
 
 /// Re-run every check against live state, then (and only then) act. An agent
@@ -1756,15 +1822,6 @@ async fn execute_proposal(state: &AppState, proposal: &access::Proposal) -> Resu
                 docker::pull_image(&image).await?;
             }
             let created = docker::duplicate_or_replace(&source, &name, &edits).await?;
-            access::copy_policy(
-                &state.data_dir,
-                &endpoint.id,
-                &live,
-                &source,
-                &created.id,
-                &created.name,
-            )
-            .map_err(ApiError::daemon)?;
             if live.name.eq_ignore_ascii_case(&created.name) {
                 access::forget_policy(&state.data_dir, &endpoint.id, &source, &live.name);
             }
@@ -1775,16 +1832,7 @@ async fn execute_proposal(state: &AppState, proposal: &access::Proposal) -> Resu
             let live = docker::live_access(&source).await?;
             let value = access_for(state, &endpoint.id, &source, &live).await;
             require_access_operate(&value)?;
-            let created = docker::recreate_container(&source, None).await?;
-            access::copy_policy(
-                &state.data_dir,
-                &endpoint.id,
-                &live,
-                &source,
-                &created.id,
-                &created.name,
-            )
-            .map_err(ApiError::daemon)?;
+            docker::recreate_container(&source, None).await?;
             access::forget_policy(&state.data_dir, &endpoint.id, &source, &live.name);
             Ok(())
         }
@@ -1989,6 +2037,7 @@ async fn overview(
 
 async fn list_containers(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<ListPage<docker::ContainerOut>>, ApiError> {
@@ -2000,7 +2049,13 @@ async fn list_containers(
     .await?;
     let mut page = page_of(items, &query)?;
     let labels = access_labels(&state, &endpoint.id, &page.items).await;
-    for (item, label) in page.items.iter_mut().zip(labels) {
+    for (item, mut label) in page.items.iter_mut().zip(labels) {
+        if principal.is_agent() {
+            if let Some(value) = &mut label {
+                value.mount = None;
+                value.reason.clear();
+            }
+        }
         item.ai_access = label;
     }
     Ok(Json(page))
@@ -2168,6 +2223,8 @@ async fn apply_stack_create(
             body.project
         )));
     }
+    // The project name may have been used by a now-removed external stack.
+    access::forget_stack_policy(&state.data_dir, &endpoint.id, &body.project);
     let dir = lock(state)
         .create_stack_dir(&endpoint.id, &body.project)
         .map_err(ApiError::daemon)?;
@@ -2564,6 +2621,17 @@ async fn stack_compose_lifecycle(
 ) -> Result<(), ApiError> {
     stacks::validate_project_name(project)?;
     let _apply = state.stack_apply.lock(&endpoint.id, project).await;
+    run_compose_lifecycle(state, endpoint, project, action, repull).await
+}
+
+// The caller holds the project lock through validation and execution.
+async fn run_compose_lifecycle(
+    state: &AppState,
+    endpoint: &Endpoint,
+    project: &str,
+    action: &str,
+    repull: bool,
+) -> Result<(), ApiError> {
     let has_file = lock(state).stack_file(&endpoint.id, project).is_some();
     if !has_file {
         return Err(ApiError::validation(
@@ -2651,17 +2719,23 @@ async fn stack_restart(
     Extension(principal): Extension<Principal>,
     Path((id, project)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Result<Json<StackRepullBody>, JsonRejection>,
+    body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let repull = body.map(|Json(body)| body.repull).unwrap_or(false);
+    // An omitted body means ordinary restart. Invalid JSON or a misspelled
+    // repull option must never silently become an Immediate operation.
+    let repull = if body.is_empty() {
+        false
+    } else {
+        serde_json::from_slice::<StackRepullBody>(&body)
+            .map_err(|_| ApiError::validation("The restart options are not valid."))?
+            .repull
+    };
     stack_action_route(
         &state, &principal, &id, &project, "restart", repull, &headers,
     )
     .await
 }
 
-/// The browser applies a stack lifecycle action immediately. An agent with an
-/// Operate stack policy only queues it; confirmation re-checks the live policy.
 async fn stack_action_route(
     state: &AppState,
     principal: &Principal,
@@ -2673,8 +2747,31 @@ async fn stack_action_route(
 ) -> Result<Response, ApiError> {
     let endpoint = require_docker(state, endpoint_id)?;
     stacks::validate_project_name(project)?;
-    if principal.is_agent() {
-        require_stack_operate(state, &endpoint.id, project).await?;
+    if let Principal::Agent { credential_id } = principal {
+        let members = stack_members(project)
+            .await
+            .map_err(|_| unverified_target())?;
+        if members.is_empty() && !lock(state).stack_exists(&endpoint.id, project) {
+            return Err(unverified_target());
+        }
+        let policy = access::load_stack_policy(&state.data_dir);
+        let value = stack_access_for(state, &policy, &endpoint.id, project, &members)
+            .await
+            .map_err(|_| unverified_target())?;
+        require_stack_access_operate(&value)?;
+        if !members.is_empty()
+            && immediate::eligible(state, credential_id, value.state, action, repull)?
+        {
+            return immediate::stack(
+                state,
+                credential_id,
+                &endpoint,
+                project,
+                action,
+                &member_ids(&members),
+            )
+            .await;
+        }
         return propose(
             state,
             principal,
@@ -3168,8 +3265,6 @@ async fn restart_container(
     action_route(&state, &principal, &id, &container_id, "restart", &headers).await
 }
 
-/// One path for a browser and for the agent. The agent never acts directly: an
-/// allowed action becomes a pending proposal, a refused one is a 403 right away.
 async fn action_route(
     state: &AppState,
     principal: &Principal,
@@ -3180,17 +3275,30 @@ async fn action_route(
 ) -> Result<Response, ApiError> {
     let endpoint = require_docker(state, endpoint_id)?;
     let container_id = docker::object_ref(container_id)?.to_string();
-    if principal.is_agent() {
-        let live = docker::live_access(&container_id).await?;
+    if let Principal::Agent { credential_id } = principal {
+        let live = docker::live_access(&container_id)
+            .await
+            .map_err(|_| unverified_target())?;
         let value = access_for(state, &endpoint.id, &container_id, &live).await;
         require_access_operate(&value)?;
+        if immediate::eligible(state, credential_id, value.state, action, false)? {
+            return immediate::container(
+                state,
+                credential_id,
+                &endpoint,
+                &container_id,
+                &live.id,
+                action,
+            )
+            .await;
+        }
         return propose(
             state,
             principal,
             access::ProposalRequest {
                 action: action.to_string(),
                 endpoint_id: endpoint.id,
-                container_id: Some(container_id),
+                container_id: Some(live.id),
                 container_name: Some(live.name),
                 project: None,
                 payload: serde_json::json!({ "action": action }),
@@ -3210,7 +3318,7 @@ async fn delete_container(
     let endpoint = require_docker(&state, &id)?;
     let container_id = docker::object_ref(&container_id)?.to_string();
     let live = docker::live_access(&container_id).await.ok();
-    act(&state, &endpoint.id, &container_id, "remove").await?;
+    docker::remove_container(&container_id).await?;
     access::forget_policy(
         &state.data_dir,
         &endpoint.id,
@@ -3326,7 +3434,7 @@ async fn update_container_settings(
             access::ProposalRequest {
                 action: "settings".into(),
                 endpoint_id: endpoint.id,
-                container_id: Some(container_id),
+                container_id: Some(live.id),
                 container_name: Some(live.name),
                 project: None,
                 payload: serde_json::to_value(&body).unwrap_or_default(),
@@ -3401,7 +3509,7 @@ async fn duplicate_container(
             access::ProposalRequest {
                 action: "duplicate".into(),
                 endpoint_id: endpoint.id,
-                container_id: Some(source),
+                container_id: Some(live.id),
                 container_name: Some(live.name),
                 project: None,
                 payload: serde_json::to_value(&body).unwrap_or_default(),
@@ -3413,14 +3521,6 @@ async fn duplicate_container(
     let live = docker::live_access(&source).await.ok();
     let created = apply_duplicate(&state, &source, body).await?;
     if let Some(live) = live {
-        let _ = access::copy_policy(
-            &state.data_dir,
-            &endpoint.id,
-            &live,
-            &source,
-            &created.id,
-            &created.name,
-        );
         if live.name.eq_ignore_ascii_case(&created.name) {
             access::forget_policy(&state.data_dir, &endpoint.id, &source, &live.name);
         }
@@ -3482,7 +3582,7 @@ async fn recreate_container(
             access::ProposalRequest {
                 action: "recreate".into(),
                 endpoint_id: endpoint.id,
-                container_id: Some(source),
+                container_id: Some(live.id),
                 container_name: Some(live.name),
                 project: None,
                 payload: serde_json::json!({ "action": "recreate" }),
@@ -3494,14 +3594,6 @@ async fn recreate_container(
     let live = docker::live_access(&source).await.ok();
     let created = docker::recreate_container(&source, None).await?;
     if let Some(live) = live {
-        let _ = access::copy_policy(
-            &state.data_dir,
-            &endpoint.id,
-            &live,
-            &source,
-            &created.id,
-            &created.name,
-        );
         access::forget_policy(&state.data_dir, &endpoint.id, &source, &live.name);
     }
     Ok(Json(created).into_response())
@@ -3583,7 +3675,6 @@ async fn act(
         "start" => docker::start_container(container_id).await?,
         "stop" => docker::stop_container(container_id).await?,
         "restart" => docker::restart_container(container_id).await?,
-        "remove" => docker::remove_container(container_id).await?,
         _ => return Err(ApiError::validation("Unknown container action.")),
     }
     Ok(StatusCode::NO_CONTENT)
@@ -3719,6 +3810,8 @@ mod console_tests {
         assert_eq!(locked.capability, access::AccessTier::Locked);
         let operate = issue_params_from_body(br#"{"capability":"operate"}"#).unwrap();
         assert_eq!(operate.capability, access::AccessTier::Operate);
+        let immediate = issue_params_from_body(br#"{"capability":"immediate"}"#).unwrap();
+        assert_eq!(immediate.capability, access::AccessTier::Immediate);
 
         for body in [
             r#"{"ttlSecs":2592001}"#,
@@ -3764,7 +3857,7 @@ mod console_tests {
         );
     }
 
-    fn stack_test_state() -> (AppState, std::path::PathBuf) {
+    pub(super) fn stack_test_state() -> (AppState, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("pisces-http-stack-{}", store::new_id()));
         let mut store = Store::open(dir.clone()).unwrap();
         store
@@ -3784,6 +3877,7 @@ mod console_tests {
                 },
                 store: Arc::new(Mutex::new(store)),
                 stack_apply: Arc::new(StackApplyLocks::default()),
+                docker_writes: Arc::new(tokio::sync::RwLock::new(())),
                 data_dir: dir.clone(),
             },
             dir,
@@ -4005,9 +4099,8 @@ mod console_tests {
     }
 
     #[cfg(unix)]
-    async fn stack_test_engine() -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+    pub(super) fn isolated_engine() -> Option<tokio::net::UnixListener> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // Isolate DOCKER_HOST and the Compose executable from concurrent tests.
         let Ok(socket) = std::env::var("PISCES_TEST_ENGINE_SOCKET") else {
@@ -4019,6 +4112,8 @@ mod console_tests {
             std::fs::write(
                 &cli,
                 r#"#!/bin/sh
+echo "$@" >> "$PATH/compose-calls"
+[ ! -e "$PATH/fail" ] || { echo "SECRET=private-value" >&2; exit 1; }
 [ "$1" = compose ] && [ "$8" = --env-file ] && [ "$(/bin/cat "$9")" = "PASSWORD=secret-env" ]
 "#,
             )
@@ -4044,7 +4139,14 @@ mod console_tests {
             std::env::var("DOCKER_HOST").unwrap(),
             format!("unix://{socket}")
         );
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        Some(tokio::net::UnixListener::bind(&socket).unwrap())
+    }
+
+    #[cfg(unix)]
+    async fn stack_test_engine() -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = isolated_engine()?;
         let deletes = Arc::new(AtomicUsize::new(0));
         let counter = deletes.clone();
         let engine = Router::new().fallback(move |req: Request| async move {
@@ -4056,10 +4158,10 @@ mod console_tests {
                 ]))
                 .into_response(),
                 "GET" if path.ends_with("/containers/safe/json") => {
-                    Json(serde_json::json!({})).into_response()
+                    Json(serde_json::json!({"Id":"safe","HostConfig":{}})).into_response()
                 }
                 "GET" if path.ends_with("/containers/risk/json") => Json(serde_json::json!({
-                    "HostConfig":{"Privileged":true}
+                    "Id":"risk","HostConfig":{"Privileged":true}
                 }))
                 .into_response(),
                 "DELETE" if path.ends_with("/containers/safe") => {
@@ -4095,6 +4197,7 @@ mod console_tests {
                 access::StackPolicyEntry {
                     endpoint_id: endpoint.into(),
                     project: project.into(),
+                    member_ids: None,
                     state,
                     updated_at: access::now(),
                     updated_by: "operator".into(),
@@ -4119,7 +4222,7 @@ mod console_tests {
         };
         let managed_exists = || lock(&state).stack_exists(endpoint, "managed");
         let policy = |project: &str| {
-            access::stack_policy_state(&access::load_stack_policy(&dir), endpoint, project)
+            access::stack_policy_state(&access::load_stack_policy(&dir), endpoint, project, &[])
         };
         let compose = "services:\n  web:\n    image: nginx\n    environment: {PASSWORD: secret-value}\n    labels: [owner=secret-owner]\n    volumes: [./secret-data:/data]\nsecrets:\n  key: {file: secret-file}\n";
         {
@@ -4297,6 +4400,7 @@ mod console_tests {
             access::StackPolicyEntry {
                 endpoint_id: endpoint.into(),
                 project: project.into(),
+                member_ids: None,
                 state: access::State::Operate,
                 updated_at: access::now(),
                 updated_by: "operator".into(),

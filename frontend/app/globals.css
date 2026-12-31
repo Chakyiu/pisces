@@ -1103,6 +1103,14 @@ td { height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); vert
 }
 
 /* AI access: credential, per-container policy, proposal queue. */
+.widget-head h2.widget-title { margin: 0; font-size: inherit; }
+.ai-confirm { margin-top: 12px; overflow-wrap: anywhere; }
+.ai-confirm strong { display: inline; color: var(--text); }
+.ai-confirm-actions, .ai-policy-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ai-confirm-actions { margin-top: 12px; }
+.ai-confirm-actions .btn { white-space: normal; min-height: var(--control-h); height: auto; }
+.ai-confirm-actions .btn:focus-visible, .ai-seg .btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; z-index: 1; }
+.ai-help a { text-decoration: underline; text-underline-offset: 2px; }
 .ai-seg { display: inline-flex; flex-wrap: wrap; }
 .ai-seg .btn[aria-checked="true"] {
   background: var(--accent);

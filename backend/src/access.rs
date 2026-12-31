@@ -155,13 +155,9 @@ pub struct CredentialRecord {
     pub issued_by: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AccessTier {
-    Locked,
-    Read,
-    Operate,
-}
+/// Capabilities and resource policies share the same ordering. Their minimum
+/// is the effective grant; legacy credentials never default to Immediate.
+pub type AccessTier = State;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -582,12 +578,36 @@ fn touch_credential_at(dir: &Path, record: &CredentialRecord, now: u64) {
 
 // --- Policy -------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// Every policy edit rewrites a whole file. A concurrent rename or grant must
+// not restore a grant that was just withdrawn, even on a different resource.
+static POLICY_LOCK: Mutex<()> = Mutex::new(());
+
+fn policy_guard() -> MutexGuard<'static, ()> {
+    POLICY_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Final authorization point after live inspection. Read both files under
+/// their writer locks so no grant/revocation can interleave the two checks.
+pub fn authorize_immediate(
+    dir: &Path,
+    credential_id: &str,
+    policy: impl FnOnce() -> State,
+) -> bool {
+    let _policy = policy_guard();
+    let _credential = credential_guard();
+    policy() == State::Immediate
+        && ensure_can_propose(dir, credential_id) == Ok(AccessTier::Immediate)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Locked,
     Read,
     Operate,
+    Immediate,
 }
 
 impl State {
@@ -596,15 +616,16 @@ impl State {
             State::Locked => "locked",
             State::Read => "read",
             State::Operate => "operate",
+            State::Immediate => "immediate",
         }
     }
 
     pub fn allows_read(self) -> bool {
-        matches!(self, State::Read | State::Operate)
+        self >= State::Read
     }
 
     pub fn allows_operate(self) -> bool {
-        matches!(self, State::Operate)
+        self >= State::Operate
     }
 }
 
@@ -694,6 +715,7 @@ fn same_policy_target(item: &PolicyEntry, entry: &PolicyEntry) -> bool {
 }
 
 pub fn remember_policy(dir: &Path, entry: PolicyEntry) -> Result<(), String> {
+    let _guard = policy_guard();
     let mut file = load_policy(dir);
     file.entries
         .retain(|item| !same_policy_target(item, &entry));
@@ -721,27 +743,23 @@ pub fn policy_state(file: &PolicyFile, endpoint_id: &str, id: &str) -> State {
             None => entry,
             Some(current) if entry.updated_at > current.updated_at => entry,
             Some(current)
-                if entry.updated_at == current.updated_at
-                    && restriction(entry.state) < restriction(current.state) =>
+                if entry.updated_at == current.updated_at && entry.state < current.state =>
             {
                 entry
             }
             Some(current) => current,
         });
     }
-    chosen.map(|entry| entry.state).unwrap_or(State::Locked)
-}
-
-/// Lower is more restrictive; used only to break a same-second tie.
-fn restriction(state: State) -> u8 {
-    match state {
-        State::Locked => 0,
-        State::Read => 1,
-        State::Operate => 2,
+    match chosen {
+        // A new identity must never inherit an Immediate grant by prefix.
+        Some(entry) if entry.state == State::Immediate && entry.container_id != id => State::Locked,
+        Some(entry) => entry.state,
+        None => State::Locked,
     }
 }
 
 pub fn forget_policy(dir: &Path, endpoint_id: &str, id: &str, name: &str) {
+    let _guard = policy_guard();
     let mut file = load_policy(dir);
     let before = file.entries.len();
     file.entries.retain(|entry| {
@@ -756,6 +774,7 @@ pub fn forget_policy(dir: &Path, endpoint_id: &str, id: &str, name: &str) {
 
 /// Keep a policy entry attached to the container after a rename.
 pub fn rename_policy(dir: &Path, endpoint_id: &str, id: &str, old_name: &str, new_name: &str) {
+    let _guard = policy_guard();
     let mut file = load_policy(dir);
     let mut changed = false;
     for entry in &mut file.entries {
@@ -773,33 +792,6 @@ pub fn rename_policy(dir: &Path, endpoint_id: &str, id: &str, old_name: &str, ne
     }
 }
 
-/// Copy the source state to a duplicate's new id before the new container is
-/// returned. A failed copy leaves the new container Locked (no entry) and the
-/// caller reports the failure.
-pub fn copy_policy(
-    dir: &Path,
-    endpoint_id: &str,
-    source: &LiveAccess,
-    source_id: &str,
-    target_id: &str,
-    target_name: &str,
-) -> Result<(), String> {
-    let file = load_policy(dir);
-    let source_id = source.canonical_id(source_id);
-    let state = policy_state(&file, endpoint_id, source_id);
-    remember_policy(
-        dir,
-        PolicyEntry {
-            container_id: target_id.to_string(),
-            endpoint_id: endpoint_id.to_string(),
-            container_name: target_name.to_string(),
-            state,
-            updated_at: now(),
-            updated_by: "pisces".to_string(),
-        },
-    )
-}
-
 // --- Stack policy ---------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -807,6 +799,9 @@ pub fn copy_policy(
 pub struct StackPolicyEntry {
     pub endpoint_id: String,
     pub project: String,
+    /// Immediate is bound to the existing members, not a reusable project name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_ids: Option<Vec<String>>,
     pub state: State,
     pub updated_at: u64,
     pub updated_by: String,
@@ -853,6 +848,7 @@ fn save_stack_policy(dir: &Path, entries: &[StackPolicyEntry]) -> Result<(), Str
 }
 
 pub fn remember_stack_policy(dir: &Path, entry: StackPolicyEntry) -> Result<(), String> {
+    let _guard = policy_guard();
     let mut file = load_stack_policy(dir);
     file.entries
         .retain(|item| !(item.endpoint_id == entry.endpoint_id && item.project == entry.project));
@@ -863,7 +859,12 @@ pub fn remember_stack_policy(dir: &Path, entry: StackPolicyEntry) -> Result<(), 
 /// A Compose project name is the stack identity. No entry means Locked;
 /// duplicate rows left behind resolve newest-first, with the more restrictive
 /// state winning a tie, so the lookup never fails open.
-pub fn stack_policy_state(file: &StackPolicyFile, endpoint_id: &str, project: &str) -> State {
+pub fn stack_policy_state(
+    file: &StackPolicyFile,
+    endpoint_id: &str,
+    project: &str,
+    member_ids: &[String],
+) -> State {
     let mut chosen: Option<&StackPolicyEntry> = None;
     for entry in file
         .entries
@@ -874,18 +875,27 @@ pub fn stack_policy_state(file: &StackPolicyFile, endpoint_id: &str, project: &s
             None => entry,
             Some(current) if entry.updated_at > current.updated_at => entry,
             Some(current)
-                if entry.updated_at == current.updated_at
-                    && restriction(entry.state) < restriction(current.state) =>
+                if entry.updated_at == current.updated_at && entry.state < current.state =>
             {
                 entry
             }
             Some(current) => current,
         });
     }
-    chosen.map(|entry| entry.state).unwrap_or(State::Locked)
+    match chosen {
+        Some(entry)
+            if entry.state == State::Immediate
+                && entry.member_ids.as_deref() != Some(member_ids) =>
+        {
+            State::Locked
+        }
+        Some(entry) => entry.state,
+        None => State::Locked,
+    }
 }
 
 pub fn forget_stack_policy(dir: &Path, endpoint_id: &str, project: &str) {
+    let _guard = policy_guard();
     let mut file = load_stack_policy(dir);
     let before = file.entries.len();
     file.entries
@@ -1808,7 +1818,7 @@ pub fn agent_call_block(
         return Some(match access_tier(record) {
             AccessTier::Locked => LOCKED_CAPABILITY_DENY,
             AccessTier::Read => READ_CAPABILITY_DENY,
-            AccessTier::Operate => AGENT_ROUTE_DENY,
+            AccessTier::Operate | AccessTier::Immediate => AGENT_ROUTE_DENY,
         });
     }
     if route == RouteAccess::Deny {
@@ -1821,7 +1831,7 @@ pub fn agent_call_block(
     }
 }
 
-pub fn ensure_can_propose(dir: &Path, credential_id: &str) -> Result<(), &'static str> {
+pub fn ensure_can_propose(dir: &Path, credential_id: &str) -> Result<AccessTier, &'static str> {
     let Some(record) = load_credentials(dir)
         .into_iter()
         .find(|record| record.id == credential_id)
@@ -1836,7 +1846,7 @@ pub fn ensure_can_propose(dir: &Path, credential_id: &str) -> Result<(), &'stati
         return Err("This agent credential is no longer active.");
     }
     match access_tier(&record) {
-        AccessTier::Operate => Ok(()),
+        tier @ (AccessTier::Operate | AccessTier::Immediate) => Ok(tier),
         AccessTier::Read => Err(READ_CAPABILITY_DENY),
         AccessTier::Locked => Err(LOCKED_CAPABILITY_DENY),
     }
@@ -2283,6 +2293,7 @@ mod tests {
         StackPolicyEntry {
             endpoint_id: "e1".into(),
             project: project.into(),
+            member_ids: None,
             state,
             updated_at,
             updated_by: "operator".into(),
@@ -2290,22 +2301,51 @@ mod tests {
     }
 
     #[test]
+    fn immediate_does_not_follow_a_reused_name_prefix_or_replaced_stack_member() {
+        let dir = test_dir();
+        remember_policy(&dir, entry("abcdef12", "web", State::Immediate, 10)).unwrap();
+        let policy = load_policy(&dir);
+        assert_eq!(policy_state(&policy, "e1", "abcdef12"), State::Immediate);
+        assert_eq!(policy_state(&policy, "e1", "abcdef1234"), State::Locked);
+        assert_eq!(policy_state(&policy, "e1", "web"), State::Locked);
+        let mut stack = stack_entry("web", State::Immediate, 10);
+        stack.member_ids = Some(vec!["abcdef12".into()]);
+        remember_stack_policy(&dir, stack).unwrap();
+        let policy = load_stack_policy(&dir);
+        assert_eq!(
+            stack_policy_state(&policy, "e1", "web", &["abcdef12".into()]),
+            State::Immediate
+        );
+        for ids in [
+            vec![],
+            vec!["new".into()],
+            vec!["abcdef12".into(), "new".into()],
+        ] {
+            assert_eq!(
+                stack_policy_state(&policy, "e1", "web", &ids),
+                State::Locked
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stack_policy_defaults_to_locked_and_scopes_by_endpoint_and_project() {
         let dir = test_dir();
         let file = load_stack_policy(&dir);
         assert!(file.readable);
-        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Locked);
+        assert_eq!(stack_policy_state(&file, "e1", "web", &[]), State::Locked);
         fs::write(stack_policy_path(&dir), "{oops").unwrap();
         let file = load_stack_policy(&dir);
         assert!(!file.readable);
-        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Locked);
+        assert_eq!(stack_policy_state(&file, "e1", "web", &[]), State::Locked);
         remember_stack_policy(&dir, stack_entry("web", State::Operate, 10)).unwrap();
         remember_stack_policy(&dir, stack_entry("web", State::Read, 20)).unwrap();
         let file = load_stack_policy(&dir);
         assert_eq!(file.entries.len(), 1);
-        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Read);
-        assert_eq!(stack_policy_state(&file, "e2", "web"), State::Locked);
-        assert_eq!(stack_policy_state(&file, "e1", "other"), State::Locked);
+        assert_eq!(stack_policy_state(&file, "e1", "web", &[]), State::Read);
+        assert_eq!(stack_policy_state(&file, "e2", "web", &[]), State::Locked);
+        assert_eq!(stack_policy_state(&file, "e1", "other", &[]), State::Locked);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2322,11 +2362,11 @@ mod tests {
         )
         .unwrap();
         let file = load_stack_policy(&dir);
-        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Locked);
+        assert_eq!(stack_policy_state(&file, "e1", "web", &[]), State::Locked);
         remember_stack_policy(&dir, stack_entry("web", State::Read, 30)).unwrap();
         forget_stack_policy(&dir, "e1", "web");
         let file = load_stack_policy(&dir);
-        assert_eq!(stack_policy_state(&file, "e1", "web"), State::Locked);
+        assert_eq!(stack_policy_state(&file, "e1", "web", &[]), State::Locked);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -142,7 +142,7 @@ pub struct ContainerOut {
     pub status_text: String,
     pub ports: Vec<PortOut>,
     pub created: i64,
-    /// `locked` / `read` / `operate` for the AI agent, when the caller asked for it.
+    /// Resource policy for the AI agent, when the caller asked for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_access: Option<AiAccessLabel>,
 }
@@ -1685,7 +1685,16 @@ fn bind_source(spec: &str) -> Option<String> {
 pub async fn live_access(id: &str) -> Result<crate::access::LiveAccess, ApiError> {
     let docker = docker()?;
     let inspected = inspect_raw(&docker, id).await?;
-    Ok(live_access_from(&inspected))
+    let live = live_access_from(&inspected);
+    if inspected.host_config.is_none()
+        || object_ref(&live.id).is_err()
+        || !(live.id.starts_with(id) || live.name == id)
+    {
+        return Err(ApiError::forbidden(
+            "The live container identity or configuration could not be verified.",
+        ));
+    }
+    Ok(live)
 }
 
 /// Create and start a new container from the inspected source plus the edits.
