@@ -238,12 +238,35 @@ test("stdio server talks to Pisces", async () => {
       json(res, 200, { ...target, endpointId: "local", status: "applied", payload: "private-value" });
       return;
     }
+    if (url.startsWith("/api/endpoints/local/containers?") && req.method === "GET") {
+      json(res, 200, {
+        items: [{
+          id: "abc",
+          name: "web",
+          aiAccess: { state: "immediate", credential: "operate", lifecycle: "proposal", limit: "credential" },
+        }],
+        total: 1,
+        nextCursor: null,
+      });
+      return;
+    }
     if (url.startsWith(`${stacks}?`) && req.method === "GET") {
-      json(res, 200, { items: [{ project: "web_1" }], total: 1, nextCursor: null });
+      json(res, 200, {
+        items: [{
+          project: "web_1",
+          aiAccess: { state: "immediate", credential: "immediate", lifecycle: "immediate", limit: "none" },
+        }],
+        total: 1,
+        nextCursor: null,
+      });
       return;
     }
     if (url === stack && req.method === "GET") {
-      json(res, 200, { project: "web_1", env: [{ key: "PASSWORD", value: "" }] });
+      json(res, 200, {
+        project: "web_1",
+        env: [{ key: "PASSWORD", value: "" }],
+        aiAccess: { state: "immediate", credential: "immediate", lifecycle: "immediate", limit: "none" },
+      });
       return;
     }
     if (url === `${stacks}/locked`) {
@@ -298,14 +321,19 @@ test("stdio server talks to Pisces", async () => {
         { ...target, action, status: "applied", message: "Applied without operator approval." });
     }
     const target = { endpointId: "local", project: "web_1" };
+    const containers = JSON.parse(await tool(client, "pisces_container_list", { endpointId: "local" }));
+    assert.equal(containers.items[0].aiAccess.lifecycle, "proposal");
+    assert.equal(containers.items[0].aiAccess.limit, "credential");
     const list = JSON.parse(await tool(client, "pisces_stack_list", {
       endpointId: "local", q: "web", limit: 5, cursor: "10",
     }));
-    assert.deepEqual(list.items, [{ project: "web_1" }]);
+    assert.equal(list.items[0].project, "web_1");
+    assert.equal(list.items[0].aiAccess.lifecycle, "immediate");
     const query = new URL(seen.at(-1).url, base).searchParams;
     assert.deepEqual(Object.fromEntries(query), { q: "web", limit: "5", cursor: "10" });
     const detail = JSON.parse(await tool(client, "pisces_stack_get", target));
     assert.deepEqual(detail.env, [{ key: "PASSWORD", value: "" }]);
+    assert.equal(detail.aiAccess.lifecycle, "immediate");
     const compose = "services:\n  web:\n    image: nginx\n    environment: {MODE: private-value}\n";
     for (const [action, params, body] of [
       ["create", { compose }, { project: "web_1", compose }],

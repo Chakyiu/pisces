@@ -79,6 +79,13 @@ impl Principal {
     pub fn is_agent(&self) -> bool {
         matches!(self, Principal::Agent { .. })
     }
+
+    pub fn agent_id(&self) -> Option<&str> {
+        match self {
+            Principal::Agent { credential_id } => Some(credential_id),
+            Principal::Browser { .. } => None,
+        }
+    }
 }
 
 pub fn now() -> u64 {
@@ -627,6 +634,47 @@ impl State {
     pub fn allows_operate(self) -> bool {
         self >= State::Operate
     }
+
+    /// Ordinary start, stop and restart use the more restrictive of the two grants.
+    pub fn ordinary_lifecycle(self, resource: State) -> State {
+        self.min(resource)
+    }
+}
+
+/// Immediate, proposal, or denied for start, stop and ordinary restart.
+pub fn lifecycle_decision(credential: State, resource: State) -> &'static str {
+    match credential.ordinary_lifecycle(resource) {
+        State::Immediate => "immediate",
+        State::Operate => "proposal",
+        State::Locked | State::Read => "denied",
+    }
+}
+
+/// Which grant keeps ordinary lifecycle below Immediate, if either does.
+pub fn lifecycle_limit(credential: State, resource: State, forced: bool) -> &'static str {
+    if forced {
+        return "forcedLock";
+    }
+    match credential.cmp(&resource) {
+        std::cmp::Ordering::Less => "credential",
+        std::cmp::Ordering::Greater => "resource",
+        std::cmp::Ordering::Equal => "none",
+    }
+}
+
+/// Active capability of one credential. Missing, revoked or expired is None.
+pub fn active_tier(dir: &Path, credential_id: &str) -> Option<AccessTier> {
+    let record = load_credentials(dir)
+        .into_iter()
+        .find(|record| record.id == credential_id)?;
+    if record.revoked_at.is_some() {
+        return None;
+    }
+    let now = now();
+    if record.expires_at <= now || idle_deadline(&record).is_some_and(|deadline| deadline <= now) {
+        return None;
+    }
+    Some(access_tier(&record))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -892,6 +940,38 @@ pub fn stack_policy_state(
         Some(entry) => entry.state,
         None => State::Locked,
     }
+}
+
+/// True when a stored Immediate stack grant no longer matches live members.
+pub fn stack_immediate_unbound(
+    file: &StackPolicyFile,
+    endpoint_id: &str,
+    project: &str,
+    member_ids: &[String],
+) -> bool {
+    let mut chosen: Option<&StackPolicyEntry> = None;
+    for entry in file
+        .entries
+        .iter()
+        .filter(|entry| entry.endpoint_id == endpoint_id && entry.project == project)
+    {
+        chosen = Some(match chosen {
+            None => entry,
+            Some(current) if entry.updated_at > current.updated_at => entry,
+            Some(current)
+                if entry.updated_at == current.updated_at && entry.state < current.state =>
+            {
+                entry
+            }
+            Some(current) => current,
+        });
+    }
+    matches!(
+        chosen,
+        Some(entry)
+            if entry.state == State::Immediate
+                && entry.member_ids.as_deref() != Some(member_ids)
+    )
 }
 
 pub fn forget_stack_policy(dir: &Path, endpoint_id: &str, project: &str) {
@@ -2330,6 +2410,27 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_lifecycle_uses_the_more_restrictive_grant() {
+        assert_eq!(lifecycle_decision(State::Immediate, State::Immediate), "immediate");
+        assert_eq!(lifecycle_decision(State::Operate, State::Immediate), "proposal");
+        assert_eq!(lifecycle_decision(State::Immediate, State::Operate), "proposal");
+        assert_eq!(lifecycle_decision(State::Immediate, State::Locked), "denied");
+        assert_eq!(lifecycle_decision(State::Read, State::Immediate), "denied");
+        assert_eq!(lifecycle_limit(State::Operate, State::Immediate, false), "credential");
+        assert_eq!(lifecycle_limit(State::Immediate, State::Operate, false), "resource");
+        assert_eq!(lifecycle_limit(State::Immediate, State::Immediate, false), "none");
+        assert_eq!(lifecycle_limit(State::Immediate, State::Locked, true), "forcedLock");
+        let dir = test_dir();
+        let mut stack = stack_entry("web", State::Immediate, 10);
+        stack.member_ids = Some(vec!["a".into(), "b".into()]);
+        remember_stack_policy(&dir, stack).unwrap();
+        let policy = load_stack_policy(&dir);
+        assert!(!stack_immediate_unbound(&policy, "e1", "web", &["a".into(), "b".into()]));
+        assert!(stack_immediate_unbound(&policy, "e1", "web", &["a".into(), "c".into()]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stack_policy_defaults_to_locked_and_scopes_by_endpoint_and_project() {
         let dir = test_dir();
         let file = load_stack_policy(&dir);
@@ -2864,6 +2965,7 @@ mod tests {
                 key: "pisces.ai".into(),
                 value: "operate".into(),
             }],
+            ai_access: None,
         };
         redact_detail(&mut detail);
         assert!(detail.env.is_empty());

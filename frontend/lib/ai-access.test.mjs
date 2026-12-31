@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { arrowChoice, auditLabel, levels, selectPolicy } from "./ai-access.ts";
+import { arrowChoice, auditLabel, grantScopeHelp, immediateGrantHelp, levels, selectPolicy } from "./ai-access.ts";
 
 test("arrow keys and clicks can only preview a new Immediate grant", () => {
   assert.deepEqual(levels, ["locked", "read", "operate", "immediate"]);
@@ -34,4 +34,11 @@ test("audit labels distinguish queueing, execution, denial and past events", () 
     [undefined, "success", "Success"],
     ["operator", "failure", "Failure"],
   ]) assert.equal(auditLabel({ executionMode, outcome }), label);
+});
+
+test("operator copy keeps stack and container grants independent", () => {
+  assert.match(grantScopeHelp("stack"), /stack actions only/);
+  assert.match(grantScopeHelp("container"), /independent of any stack policy/);
+  assert.match(immediateGrantHelp("container"), /Immediate credential/);
+  assert.match(immediateGrantHelp("stack"), /Operate credential queues a proposal/);
 });

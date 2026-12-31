@@ -71,7 +71,7 @@ export const TOOLS = [
   {
     name: "pisces_container_list",
     description:
-      "List containers visible to the agent credential. Policy may hide rows or fields.",
+      "List containers visible to the agent credential. Each row includes aiAccess.state for the container policy and aiAccess.lifecycle for ordinary start, stop or restart with this credential.",
     inputSchema: {
       type: "object",
       properties: {
@@ -92,7 +92,7 @@ export const TOOLS = [
   },
   {
     name: "pisces_container_get",
-    description: "Inspect one container under the agent redaction rules.",
+    description: "Inspect one container under the agent redaction rules. Includes aiAccess.lifecycle for this credential.",
     inputSchema: {
       type: "object",
       properties: { endpointId: endpointProp, containerId: containerProp },
@@ -144,7 +144,7 @@ export const TOOLS = [
   },
   {
     name: "pisces_stack_list",
-    description: "List Compose stacks that the agent can read on a Docker endpoint.",
+    description: "List Compose stacks that the agent can read on a Docker endpoint. Each row includes stack aiAccess; container actions still use each container policy.",
     inputSchema: {
       type: "object",
       properties: {
@@ -158,7 +158,7 @@ export const TOOLS = [
   },
   {
     name: "pisces_stack_get",
-    description: "Inspect one Compose stack with secrets and mount sources redacted.",
+    description: "Inspect one Compose stack with secrets and mount sources redacted. Includes stack aiAccess.lifecycle; member container actions stay on container tools.",
     inputSchema: stackSchema(),
   },
   {
@@ -503,7 +503,7 @@ export async function handleRpc(message, request, audit = null) {
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "pisces-ai", version: "0.1.0" },
         instructions:
-          "Pending means queued for operator approval, not executed. With both Immediate grants, lifecycle calls can return applied: Docker completed the operation, not a service health check. Check the resource before retrying an unverified action.",
+          "Pending means queued for operator approval, not executed. With both Immediate grants, lifecycle calls can return applied: Docker completed the operation, not a service health check. Check the resource before retrying an unverified action. List and get include aiAccess.lifecycle, aiAccess.credential and aiAccess.limit for this credential. Stack Immediate covers stack actions only.",
       },
     };
   }

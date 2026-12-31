@@ -22,7 +22,7 @@ pub(super) fn eligible(
 ) -> Result<bool, ApiError> {
     let tier =
         access::ensure_can_propose(&state.data_dir, credential_id).map_err(ApiError::forbidden)?;
-    Ok(tier.min(policy) == access::State::Immediate
+    Ok(access::lifecycle_decision(tier, policy) == "immediate"
         && matches!(action, "start" | "stop" | "restart")
         && !repull)
 }

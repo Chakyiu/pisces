@@ -146,6 +146,7 @@ export type AiAccess = {
   reason: string;
   mount?: string | null;
   readable: boolean;
+  scope?: "container" | "stack";
 };
 
 export type AiAccessItem = AiAccessLabel & {
@@ -163,6 +164,9 @@ export type AiAccessLabel = {
   forcedLocked: boolean;
   reason: string;
   mount?: string | null;
+  credential?: AiAccessState;
+  lifecycle?: "immediate" | "proposal" | "denied";
+  limit?: "credential" | "resource" | "forcedLock" | "none";
 };
 
 export type AgentCredential = {

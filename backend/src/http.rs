@@ -269,6 +269,8 @@ struct StackView {
     compose: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     env: Option<Vec<docker::EnvOut>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ai_access: Option<docker::AiAccessLabel>,
 }
 
 #[derive(Serialize)]
@@ -308,6 +310,8 @@ struct AiAccessOut {
     reason: String,
     mount: Option<String>,
     readable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
 }
 
 fn credential_out(view: access::CredentialView) -> CredentialOut {
@@ -862,7 +866,35 @@ fn ai_access_out(value: AccessState) -> AiAccessOut {
         reason: value.reason,
         mount: value.mount,
         readable: value.readable,
+        scope: None,
     }
+}
+
+fn agent_access_label(
+    state: &AppState,
+    principal: &Principal,
+    value: &AccessState,
+) -> docker::AiAccessLabel {
+    let mut label = docker::AiAccessLabel {
+        state: value.state.as_str().to_string(),
+        forced_locked: value.forced,
+        reason: String::new(),
+        mount: None,
+        credential: None,
+        lifecycle: None,
+        limit: None,
+    };
+    if let Some(credential_id) = principal.agent_id() {
+        if let Some(credential) = access::active_tier(&state.data_dir, credential_id) {
+            label.credential = Some(credential.as_str().to_string());
+            label.lifecycle =
+                Some(access::lifecycle_decision(credential, value.state).to_string());
+            label.limit = Some(
+                access::lifecycle_limit(credential, value.state, value.forced).to_string(),
+            );
+        }
+    }
+    label
 }
 
 /// Policy plus live forced lock. Forced lock always wins over the stored state.
@@ -1023,10 +1055,17 @@ async fn stack_access_for(
             });
         }
     }
+    let ids = member_ids(containers);
+    let state_value = access::stack_policy_state(policy, endpoint_id, project, &ids);
+    let reason = if access::stack_immediate_unbound(policy, endpoint_id, project, &ids) {
+        "the stack member identities changed".to_string()
+    } else {
+        String::new()
+    };
     Ok(AccessState {
-        state: access::stack_policy_state(policy, endpoint_id, project, &member_ids(containers)),
+        state: state_value,
         forced: false,
-        reason: String::new(),
+        reason,
         mount: None,
         readable: policy.readable,
     })
@@ -1124,6 +1163,9 @@ async fn access_labels(
                     forced_locked: out.forced_locked,
                     reason: out.reason,
                     mount: out.mount,
+                    credential: None,
+                    lifecycle: None,
+                    limit: None,
                 })
             }
             Err(_) => None,
@@ -1212,7 +1254,9 @@ async fn get_ai_access(
     let endpoint = require_docker(&state, &id)?;
     let container_id = docker::object_ref(&container_id)?;
     let value = container_access(&state, &endpoint.id, container_id).await?;
-    Ok(Json(ai_access_out(value)))
+    let mut out = ai_access_out(value);
+    out.scope = Some("container");
+    Ok(Json(out))
 }
 
 async fn put_ai_access(
@@ -1278,7 +1322,9 @@ async fn get_stack_ai_access(
         return Err(ApiError::not_found(format!("{project} was not found.")));
     }
     let value = stack_access(&state, &endpoint.id, &project).await?;
-    Ok(Json(ai_access_out(value)))
+    let mut out = ai_access_out(value);
+    out.scope = Some("stack");
+    Ok(Json(out))
 }
 
 async fn put_stack_ai_access(
@@ -2054,6 +2100,23 @@ async fn list_containers(
             if let Some(value) = &mut label {
                 value.mount = None;
                 value.reason.clear();
+                if let Some(credential_id) = principal.agent_id() {
+                    if let Some(credential) = access::active_tier(&state.data_dir, credential_id) {
+                        let resource = match value.state.as_str() {
+                            "read" => access::State::Read,
+                            "operate" => access::State::Operate,
+                            "immediate" => access::State::Immediate,
+                            _ => access::State::Locked,
+                        };
+                        value.credential = Some(credential.as_str().to_string());
+                        value.lifecycle =
+                            Some(access::lifecycle_decision(credential, resource).to_string());
+                        value.limit = Some(
+                            access::lifecycle_limit(credential, resource, value.forced_locked)
+                                .to_string(),
+                        );
+                    }
+                }
             }
         }
         item.ai_access = label;
@@ -2087,6 +2150,8 @@ async fn list_stacks(
             )
             .await?;
             if value.state.allows_read() {
+                let mut stack = stack;
+                stack.ai_access = Some(agent_access_label(&state, &principal, &value));
                 allowed.push(stack);
             }
         }
@@ -2119,6 +2184,7 @@ fn stack_views(
                 container_details: Vec::new(),
                 compose: None,
                 env: None,
+                ai_access: None,
             }
         })
         .collect();
@@ -2136,6 +2202,7 @@ fn stack_views(
                 container_details: Vec::new(),
                 compose: None,
                 env: None,
+                ai_access: None,
             });
         }
     }
@@ -2304,6 +2371,7 @@ async fn get_stack(
             container_details,
             compose,
             env: stored_env.clone(),
+            ai_access: None,
         }
     } else {
         StackView {
@@ -2317,6 +2385,7 @@ async fn get_stack(
             container_details: Vec::new(),
             compose,
             env: stored_env,
+            ai_access: None,
         }
     };
     if principal.is_agent() {
@@ -2328,6 +2397,8 @@ async fn get_stack(
                 entry.value.clear();
             }
         }
+        let value = stack_access(&state, &endpoint.id, &view.project).await?;
+        view.ai_access = Some(agent_access_label(&state, &principal, &value));
     }
     Ok(Json(view))
 }
@@ -2892,6 +2963,7 @@ async fn container_detail(
     if principal.is_agent() {
         let value = container_access(&state, &endpoint.id, container_id).await?;
         require_access_read(&value)?;
+        detail.ai_access = Some(agent_access_label(&state, &principal, &value));
     }
     redact_detail_for_agent(&principal, &mut detail);
     Ok(Json(detail))
@@ -4489,6 +4561,7 @@ echo "$@" >> "$PATH/compose-calls"
                 key: "owner".into(),
                 value: "secret-label".into(),
             }],
+            ai_access: None,
         }
     }
 

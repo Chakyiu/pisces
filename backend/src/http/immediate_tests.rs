@@ -17,6 +17,7 @@ struct Engine {
     replaced: bool,
     fail_at: Option<usize>,
     running: bool,
+    members_changed: bool,
 }
 
 impl Engine {
@@ -25,19 +26,21 @@ impl Engine {
         if req.method() == "GET" {
             if path == "json" {
                 let state = if self.running { "running" } else { "exited" };
+                let member = if self.members_changed { "c" } else { "b" };
                 return Json(json!([
                     {"Id":"a", "State":state, "Labels":{"com.docker.compose.project":"web","com.docker.compose.service":"app"}},
-                    {"Id":"b", "State":state, "Labels":{"com.docker.compose.project":"web","com.docker.compose.service":"db"}},
+                    {"Id":member, "State":state, "Labels":{"com.docker.compose.project":"web","com.docker.compose.service":"db"}},
                 ])).into_response();
             }
             let id = path.strip_suffix("/json").unwrap();
             if self.broken {
                 return Json(json!({"HostConfig":{}})).into_response();
             }
+            let member = if self.members_changed { "c" } else { "b" };
             return Json(json!({
                 "Id":if self.replaced { "different" } else { id },
                 "Name":format!("/{id}"),
-                "HostConfig":{"Privileged": self.privileged && id == "b"},
+                "HostConfig":{"Privileged": self.privileged && id == member},
                 "Config":{"Image":"nginx","Env":["PASSWORD=private-value"]}
             }))
             .into_response();
@@ -132,13 +135,18 @@ impl Fixture {
     }
 
     async fn grant(&self, stack: bool, policy: access::State) {
+        self.grant_target(stack, if stack { "web" } else { "a" }, policy)
+            .await;
+    }
+
+    async fn grant_target(&self, stack: bool, id: &str, policy: access::State) {
         let path = if stack {
-            "/api/ai-access/stacks/endpoint-1/web"
+            format!("/api/ai-access/stacks/endpoint-1/{id}")
         } else {
-            "/api/ai-access/endpoint-1/a"
+            format!("/api/ai-access/endpoint-1/{id}")
         };
         let (status, _) = self
-            .send("", "PUT", path, &json!({"state":policy}).to_string())
+            .send("", "PUT", &path, &json!({"state":policy}).to_string())
             .await;
         assert_eq!(status, 204);
     }
@@ -479,5 +487,138 @@ async fn revalidate_after_serialization_and_never_retry_failures() {
     let audit = fs::read_to_string(f.state.data_dir.join("audit_events.json")).unwrap();
     assert!(
         !audit.contains("private-value") && !audit.contains(secret) && !audit.contains("payload")
+    );
+}
+
+#[tokio::test]
+async fn observed_stack_immediate_does_not_cover_locked_members() {
+    let Some(f) = Fixture::new() else { return };
+    f.grant_target(false, "a", Immediate).await;
+    f.grant_target(false, "b", Locked).await;
+    f.grant(true, Immediate).await;
+
+    let immediate = f.issue(Immediate);
+    let operate = f.issue(Operate);
+    let read = f.issue(Read);
+
+    let (status, list) = f.send(&immediate.secret, "GET", "containers", "").await;
+    assert_eq!(status, 200, "{list}");
+    let items = list["items"].as_array().unwrap();
+    let app = items.iter().find(|item| item["id"] == "a").unwrap();
+    let db = items.iter().find(|item| item["id"] == "b").unwrap();
+    assert_eq!(app["aiAccess"]["state"], "immediate");
+    assert_eq!(app["aiAccess"]["credential"], "immediate");
+    assert_eq!(app["aiAccess"]["lifecycle"], "immediate");
+    assert_eq!(app["aiAccess"]["limit"], "none");
+    assert_eq!(db["aiAccess"]["state"], "locked");
+    assert_eq!(db["aiAccess"]["lifecycle"], "denied");
+    assert_eq!(db["aiAccess"]["limit"], "resource");
+    assert!(!app.to_string().contains(&immediate.secret));
+
+    let (status, operate_list) = f.send(&operate.secret, "GET", "containers", "").await;
+    assert_eq!(status, 200, "{operate_list}");
+    let operate_app = operate_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "a")
+        .unwrap();
+    assert_eq!(operate_app["aiAccess"]["state"], "immediate");
+    assert_eq!(operate_app["aiAccess"]["credential"], "operate");
+    assert_eq!(operate_app["aiAccess"]["lifecycle"], "proposal");
+    assert_eq!(operate_app["aiAccess"]["limit"], "credential");
+
+    let (status, read_list) = f.send(&read.secret, "GET", "containers", "").await;
+    assert_eq!(status, 200, "{read_list}");
+    let read_app = read_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "a")
+        .unwrap();
+    assert_eq!(read_app["aiAccess"]["lifecycle"], "denied");
+    assert_eq!(read_app["aiAccess"]["limit"], "credential");
+
+    let (status, stacks) = f.send(&immediate.secret, "GET", "stacks", "").await;
+    assert_eq!(status, 200, "{stacks}");
+    assert_eq!(stacks["items"][0]["project"], "web");
+    assert_eq!(stacks["items"][0]["aiAccess"]["state"], "immediate");
+    assert_eq!(stacks["items"][0]["aiAccess"]["lifecycle"], "immediate");
+    assert_eq!(stacks["items"][0]["aiAccess"]["credential"], "immediate");
+
+    let (status, operate_stacks) = f.send(&operate.secret, "GET", "stacks", "").await;
+    assert_eq!(status, 200, "{operate_stacks}");
+    assert_eq!(operate_stacks["items"][0]["aiAccess"]["lifecycle"], "proposal");
+    assert_eq!(operate_stacks["items"][0]["aiAccess"]["limit"], "credential");
+
+    let (status, detail) = f.send(&immediate.secret, "GET", "containers/a", "").await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["aiAccess"]["lifecycle"], "immediate");
+    assert!(!detail.to_string().contains("private-value"));
+    let (status, stack) = f.send(&immediate.secret, "GET", "stacks/web", "").await;
+    assert_eq!(status, 200, "{stack}");
+    assert_eq!(stack["aiAccess"]["lifecycle"], "immediate");
+    assert_eq!(stack["aiAccess"]["state"], "immediate");
+
+    let (status, operator) = f.send("", "GET", "/api/ai-access/stacks/endpoint-1/web", "").await;
+    assert_eq!(status, 200, "{operator}");
+    assert_eq!(operator["state"], "immediate");
+    assert_eq!(operator["scope"], "stack");
+    assert!(operator.get("credential").is_none());
+
+    let (status, reply) = f
+        .send(&immediate.secret, "POST", "containers/a/restart", "")
+        .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["status"], "applied");
+    assert_eq!(f.engine.lock().unwrap().writes, ["a/restart"]);
+    assert!(f.proposals().is_empty());
+
+    let (status, reply) = f
+        .send(&operate.secret, "POST", "containers/a/restart", "")
+        .await;
+    assert_eq!(status, 202, "{reply}");
+    assert_eq!(reply["status"], "pending");
+    assert_eq!(f.engine.lock().unwrap().writes, ["a/restart"]);
+    assert_eq!(f.proposals().len(), 1);
+
+    let (status, reply) = f
+        .send(&immediate.secret, "POST", "containers/b/restart", "")
+        .await;
+    assert_eq!(status, 403, "{reply}");
+    assert_eq!(f.engine.lock().unwrap().writes, ["a/restart"]);
+
+    let (status, reply) = f
+        .send(&operate.secret, "POST", "stacks/web/restart", "")
+        .await;
+    assert_eq!(status, 202, "{reply}");
+    assert_eq!(f.proposals().len(), 2);
+
+    let (status, reply) = f
+        .send(&immediate.secret, "POST", "stacks/web/restart", "")
+        .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["status"], "applied");
+    assert_eq!(
+        f.engine.lock().unwrap().writes,
+        ["a/restart", "a/restart", "b/restart"]
+    );
+    assert_eq!(f.proposals().len(), 2);
+
+    f.engine.lock().unwrap().members_changed = true;
+    let (status, stacks) = f.send(&immediate.secret, "GET", "stacks", "").await;
+    assert_eq!(status, 200, "{stacks}");
+    assert!(stacks["items"].as_array().unwrap().is_empty());
+    let (status, operator) = f.send("", "GET", "/api/ai-access/stacks/endpoint-1/web", "").await;
+    assert_eq!(status, 200, "{operator}");
+    assert_eq!(operator["state"], "locked");
+    assert_eq!(operator["reason"], "the stack member identities changed");
+    let (status, reply) = f
+        .send(&immediate.secret, "POST", "stacks/web/restart", "")
+        .await;
+    assert_eq!(status, 403, "{reply}");
+    assert_eq!(
+        f.engine.lock().unwrap().writes,
+        ["a/restart", "a/restart", "b/restart"]
     );
 }
